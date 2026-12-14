@@ -279,6 +279,8 @@ curl -s localhost:8788/metrics | head
 | `upstream` | string | —（必填） | 服务商基础地址，例如 `https://api.xingchiapi.com/v1` |
 | `upstream_timeout` | duration | `10m` | 单次交换总超时 |
 | `admin_token` | string | 空 | 启用 `/admin/*`；为空则关闭管理 API |
+| `probe_cache_seconds` | int | `30` | 缓存幂等 GET 探测（`models`、`props`），避免 agent 每轮都多一次上游往返；`0` 关闭 |
+| `first_byte_timeout_seconds` | int | `45` | 等待上游响应头的最长秒数，超时即中止并重试一次；把挂起的上游调用变成快速失败，而不是数分钟等待 |
 | `defaults` | object | — | 租户继承的策略 |
 | `tenants[]` | array | —（必填） | 至少一个租户 |
 
@@ -589,6 +591,25 @@ deploy/                加固的 systemd 单元
 测试覆盖：两种协议的轮次计数、无损性（标记、100 KB 输出、图片）、多次折叠不重复、缓存 key 派生、usage 解析（JSON、嵌套、SSE、缺 prompt 计数）、认证、限速、流式透传、上限重试，以及经完整代理的无损性。
 
 ---
+
+### 19.x 延迟到底花在哪里
+
+在真实服务商、约 8 万 token 会话下实测：
+
+| 环节 | 耗时 |
+|---|---|
+| TurnShield 自身处理（解析 + 折叠 + 编码） | **0–1 毫秒** |
+| 上游首字节 | 3–10 秒 |
+| 上游流式尾部 | 0–180 秒（取决于服务商，波动很大） |
+| `GET /v1/models` 探测：未命中 → 命中 | 1.09 秒 → **0.001 秒** |
+| `GET /v1/props` 探测：未命中 → 命中 | 1.10 秒 → **0.001 秒** |
+
+同一请求 A/B：直连 3.3 秒，经 TurnShield 2.5 秒，可见守卫本身不增加可测量的延迟。两个参数控制延迟：
+
+- `probe_cache_seconds`（默认 30）：消除每轮的 models/props 往返。
+- `first_byte_timeout_seconds`（默认 45）：挂起的上游调用会被中止并重试一次，最坏约 90 秒，而不是等满 `upstream_timeout`（10 分钟）。
+
+如果客户端仍然觉得慢，原因在上游：首字节时间加上流式回答的时长。调参前先看请求日志里的 `prep_ms` / `upstream_ms` / `ttfb_ms`。
 
 ## 20. 客户端兼容性
 

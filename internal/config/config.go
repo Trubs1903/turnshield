@@ -45,20 +45,28 @@ type File struct {
 	Listen   string `json:"listen"`
 	Upstream string `json:"upstream"`
 	// UpstreamTimeout caps a single upstream exchange (connect + headers + body).
-	UpstreamTimeout string   `json:"upstream_timeout"`
-	AdminToken      string   `json:"admin_token"`
-	Defaults        Policy   `json:"defaults"`
-	Tenants         []Tenant `json:"tenants"`
+	UpstreamTimeout string `json:"upstream_timeout"`
+	AdminToken      string `json:"admin_token"`
+	// ProbeCacheSeconds caches idempotent GET probes (models, props) so a client
+	// does not pay an upstream round trip on every turn. 0 disables it.
+	ProbeCacheSeconds int `json:"probe_cache_seconds"`
+	// FirstByteTimeoutSeconds bounds how long the shield waits for upstream
+	// response headers; a hung request is retried instead of blocking for minutes.
+	FirstByteTimeoutSeconds int      `json:"first_byte_timeout_seconds"`
+	Defaults                Policy   `json:"defaults"`
+	Tenants                 []Tenant `json:"tenants"`
 }
 
 // Config is the validated runtime configuration.
 type Config struct {
-	Listen          string
-	Upstream        string
-	UpstreamTimeout time.Duration
-	AdminToken      string
-	Defaults        Policy
-	Tenants         []Tenant
+	Listen                  string
+	Upstream                string
+	UpstreamTimeout         time.Duration
+	AdminToken              string
+	ProbeCacheSeconds       int
+	FirstByteTimeoutSeconds int
+	Defaults                Policy
+	Tenants                 []Tenant
 }
 
 var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -129,10 +137,12 @@ func Load(path string) (*Config, error) {
 	}
 
 	cfg := &Config{
-		Listen:     file.Listen,
-		Upstream:   strings.TrimRight(expand(file.Upstream), "/"),
-		AdminToken: expand(file.AdminToken),
-		Defaults:   file.Defaults,
+		Listen:                  file.Listen,
+		Upstream:                strings.TrimRight(expand(file.Upstream), "/"),
+		AdminToken:              expand(file.AdminToken),
+		ProbeCacheSeconds:       file.ProbeCacheSeconds,
+		FirstByteTimeoutSeconds: file.FirstByteTimeoutSeconds,
+		Defaults:                file.Defaults,
 	}
 	if cfg.Listen == "" {
 		// Loopback by default: /metrics and the dashboard must never be exposed
@@ -143,6 +153,12 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("upstream is required")
 	}
 	cfg.UpstreamTimeout = 10 * time.Minute
+	if cfg.ProbeCacheSeconds == 0 {
+		cfg.ProbeCacheSeconds = 30 // default: 30s
+	}
+	if cfg.FirstByteTimeoutSeconds <= 0 {
+		cfg.FirstByteTimeoutSeconds = 45 // default: 45s
+	}
 	if file.UpstreamTimeout != "" {
 		parsed, err := time.ParseDuration(file.UpstreamTimeout)
 		if err != nil {

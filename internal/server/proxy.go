@@ -21,6 +21,7 @@ const Version = "1.0.0"
 // cap, forward it, and recover once if the provider still refuses.
 func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
+	var prepMs, upstreamMs, ttfbMs int64
 	proto := turns.DetectProtocol(r.URL.Path)
 	status := http.StatusBadGateway
 	var tenant *config.Tenant
@@ -46,6 +47,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			"folded_turns", folded, "retried", retried,
 			"transcript_chars", transcriptChars, "lossless", lossless, "cache_key_set", cacheKeySet,
 			"duration_ms", time.Since(started).Milliseconds(),
+			"prep_ms", prepMs, "upstream_ms", upstreamMs, "ttfb_ms", ttfbMs,
 		)
 	}()
 
@@ -83,9 +85,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// GET and other bodyless calls (model listing, health probes) pass straight through.
+	// GET and other bodyless calls (model listing, props probes) are cached briefly:
+	// agents ask for them on every turn and the answer changes rarely.
 	if len(raw) == 0 || r.Method != http.MethodPost {
-		status = s.forwardRaw(w, r, tenant, proto, raw, &retried)
+		status = s.serveProbe(w, r, tenant, proto, raw, &retried)
 		return
 	}
 
@@ -144,7 +147,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	prepMs = time.Since(started).Milliseconds()
+	upstreamStart := time.Now()
 	resp, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), payload, wantsStream(r), r.Header.Get("User-Agent"))
+	upstreamMs = time.Since(upstreamStart).Milliseconds()
 	if err != nil {
 		if r.Context().Err() != nil {
 			// The client hung up (timeouts, cancelled turn): not an upstream fault.
@@ -208,8 +214,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(status)
 
 	var capture captureBuffer
+	firstByte := time.Now()
 	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		flushCopy(w, resp.Body, &capture)
+		flushCopy(w, resp.Body, &capture, firstByte, &ttfbMs)
 		recordUsage(s, tenant, tstats, capture.Bytes(), true, &before, &after, r)
 		return
 	}
@@ -263,6 +270,67 @@ func (c *captureBuffer) Write(p []byte) (int, error) {
 
 func (c *captureBuffer) Bytes() []byte { return c.buf.Bytes() }
 
+// serveProbe answers idempotent GET probes from a short-lived cache, falling back to
+// the upstream on a miss. Only GET/HEAD on non-conversation paths are cached.
+func (s *Server) serveProbe(w http.ResponseWriter, r *http.Request, tenant *config.Tenant, proto turns.Protocol, raw []byte, retried *bool) int {
+	cacheable := (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		strings.HasPrefix(r.URL.Path, "/v1/") && !strings.Contains(r.URL.Path, "responses")
+	ttl := time.Duration(s.cfg().ProbeCacheSeconds) * time.Second
+	key := tenant.Name + "|" + r.Method + "|" + r.URL.RequestURI()
+
+	if cacheable && ttl > 0 {
+		s.probeMu.Lock()
+		entry, ok := s.probes[key]
+		s.probeMu.Unlock()
+		if ok && time.Now().Before(entry.expires) {
+			if entry.contentType != "" {
+				w.Header().Set("Content-Type", entry.contentType)
+			}
+			w.Header().Set("X-TurnShield-Cache", "hit")
+			w.Header().Set("X-TurnShield-Version", Version)
+			w.WriteHeader(entry.status)
+			_, _ = w.Write(entry.body)
+			s.metrics.Counter("turnshield_probe_cache_total", map[string]string{"tenant": tenant.Name, "result": "hit"}).Add(1)
+			return entry.status
+		}
+	}
+
+	resp, err := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, false, r.Header.Get("User-Agent"))
+	if err != nil {
+		if r.Context().Err() != nil {
+			return 499
+		}
+		writeError(w, http.StatusBadGateway, "upstream_unreachable", err.Error())
+		return http.StatusBadGateway
+	}
+	defer resp.Body.Close()
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if readErr != nil {
+		writeError(w, http.StatusBadGateway, "upstream_read_failed", readErr.Error())
+		return http.StatusBadGateway
+	}
+	// Cache 404s too: clients probe optional endpoints (props) on every turn and
+	// the upstream answer for a fixed path does not change within the TTL.
+	if cacheable && ttl > 0 && resp.StatusCode < 500 {
+		s.probeMu.Lock()
+		if len(s.probes) > 512 { // keep the map bounded
+			s.probes = map[string]probeEntry{}
+		}
+		s.probes[key] = probeEntry{
+			status: resp.StatusCode, contentType: resp.Header.Get("Content-Type"),
+			body: body, expires: time.Now().Add(ttl),
+		}
+		s.probeMu.Unlock()
+		s.metrics.Counter("turnshield_probe_cache_total", map[string]string{"tenant": tenant.Name, "result": "miss"}).Add(1)
+	}
+	copyUpstreamHeaders(w.Header(), resp.Header)
+	w.Header().Set("X-TurnShield-Cache", "miss")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(body)
+	return resp.StatusCode
+}
+
 // forwardRaw proxies a body the shield does not understand.
 func (s *Server) forwardRaw(w http.ResponseWriter, r *http.Request, tenant *config.Tenant, proto turns.Protocol, raw []byte, retried *bool) int {
 	resp, err := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, wantsStream(r), r.Header.Get("User-Agent"))
@@ -277,7 +345,7 @@ func (s *Server) forwardRaw(w http.ResponseWriter, r *http.Request, tenant *conf
 	copyUpstreamHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		flushCopy(w, resp.Body, nil)
+		flushCopy(w, resp.Body, nil, time.Now(), nil)
 		return resp.StatusCode
 	}
 	_, _ = io.Copy(w, resp.Body)
@@ -313,12 +381,15 @@ func wantsStream(r *http.Request) bool {
 }
 
 // flushCopy streams without buffering so SSE tokens reach the client immediately.
-func flushCopy(w http.ResponseWriter, body io.Reader, tee io.Writer) {
+func flushCopy(w http.ResponseWriter, body io.Reader, tee io.Writer, started time.Time, ttfb *int64) {
 	flusher, _ := w.(http.Flusher)
 	buf := make([]byte, 32<<10)
 	for {
 		n, err := body.Read(buf)
 		if n > 0 {
+			if ttfb != nil && *ttfb == 0 {
+				*ttfb = time.Since(started).Milliseconds()
+			}
 			if tee != nil {
 				_, _ = tee.Write(buf[:n])
 			}

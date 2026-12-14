@@ -50,6 +50,8 @@ type Server struct {
 	stats    map[string]*tenantStats
 	inflight atomic.Int64
 	started  time.Time
+	probeMu  sync.Mutex
+	probes   map[string]probeEntry
 }
 
 // tenantStats are per-tenant counters shown by /admin/stats.
@@ -66,6 +68,14 @@ type tenantStats struct {
 }
 
 func (s *Server) cfg() *config.Config { return s.cfgPtr.Load() }
+
+// probeEntry caches an idempotent GET response (model list, props) for a short TTL.
+type probeEntry struct {
+	status      int
+	contentType string
+	body        []byte
+	expires     time.Time
+}
 
 func (s *Server) tenantStatsFor(name string) *tenantStats {
 	s.mu.RLock()
@@ -127,6 +137,7 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 		log:      logger,
 		limiters: map[string]*limiter{},
 		stats:    map[string]*tenantStats{},
+		probes:   map[string]probeEntry{},
 		started:  time.Now(),
 	}
 	s.cfgPtr.Store(cfg)
@@ -140,7 +151,7 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   15 * time.Second,
 			ExpectContinueTimeout: time.Second,
-			ResponseHeaderTimeout: 5 * time.Minute,
+			ResponseHeaderTimeout: time.Duration(cfg.FirstByteTimeoutSeconds) * time.Second,
 		},
 	}
 	for i := range cfg.Tenants {

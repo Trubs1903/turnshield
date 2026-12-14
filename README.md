@@ -279,6 +279,8 @@ curl -s localhost:8788/metrics | head
 | `upstream` | string | — (required) | provider base URL, e.g. `https://api.xingchiapi.com/v1` |
 | `upstream_timeout` | duration | `10m` | whole-exchange timeout |
 | `admin_token` | string | empty | enables `/admin/*`; empty disables the admin API |
+| `probe_cache_seconds` | int | `30` | caches idempotent GET probes (`models`, `props`) so an agent does not pay an upstream round trip every turn; `0` disables |
+| `first_byte_timeout_seconds` | int | `45` | how long to wait for upstream response headers before aborting and retrying once; turns a hung provider call into a fast failure instead of a multi-minute stall |
 | `defaults` | object | — | policy inherited by tenants |
 | `tenants[]` | array | — (required) | at least one tenant |
 
@@ -607,6 +609,30 @@ parsing (JSON, nested, SSE, missing prompt counter), auth, rate limiting,
 streaming pass-through, retry-on-limit, and losslessness through the full proxy.
 
 ---
+
+### 19.x Where the latency actually goes
+
+Measured against a real provider with an 80k-token conversation:
+
+| Component | Time |
+|---|---|
+| TurnShield preparation (parse + fold + encode) | **0–1 ms** |
+| Upstream time to first byte | 3–10 s |
+| Upstream stream tail | 0–180 s (provider dependent, highly variable) |
+| `GET /v1/models` probe, cache miss → hit | 1.09 s → **0.001 s** |
+| `GET /v1/props` probe, cache miss → hit | 1.10 s → **0.001 s** |
+
+The shield adds no measurable latency: an A/B of the same request gave 3.3 s direct
+and 2.5 s through the shield. Two knobs control it:
+
+- `probe_cache_seconds` (default 30) removes the per-turn model/props round trips.
+- `first_byte_timeout_seconds` (default 45) aborts a hung upstream call and retries
+  it once, so a stalled provider costs ~90 s worst case instead of the full
+  `upstream_timeout` (10 minutes).
+
+If a client still feels slow, the cause is upstream: time to first byte plus the
+length of the streamed answer. Check `prep_ms`/`upstream_ms`/`ttfb_ms` in the
+request log before tuning anything else.
 
 ## 20. Client compatibility
 
