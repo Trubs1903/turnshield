@@ -501,7 +501,7 @@ func (s *Server) serveProbe(w http.ResponseWriter, r *http.Request, tenant *conf
 
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if readErr == nil && r.URL.Path == "/v1/models" && tenant.ContextLength > 0 {
-		body = advertiseContextLength(body, tenant.ContextLength)
+		body = advertiseModelCaps(body, tenant)
 	}
 	if readErr != nil {
 		writeError(w, http.StatusBadGateway, "upstream_read_failed", readErr.Error())
@@ -528,9 +528,27 @@ func (s *Server) serveProbe(w http.ResponseWriter, r *http.Request, tenant *conf
 	return resp.StatusCode
 }
 
-// advertiseContextLength adds a context length to a model list the provider leaves
-// bare, so every client sizes its own context and compressor from one number.
-func advertiseContextLength(body []byte, ctx int) []byte {
+// defaultThinkingLevels is what these relays accept as reasoning.effort. It is
+// advertised so a client that discovers models from the endpoint offers the same
+// choices Pi shows from its local models.json, instead of a narrower default.
+var defaultThinkingLevels = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+
+func thinkingLevelsFor(tenant *config.Tenant) []string {
+	if len(tenant.ThinkingLevels) > 0 {
+		return tenant.ThinkingLevels
+	}
+	return defaultThinkingLevels
+}
+
+// advertiseModelCaps adds the facts the provider leaves out of /v1/models: the
+// context window and the reasoning efforts it accepts. TurnShield forwards the
+// client's reasoning field untouched, so this only tells clients what they may
+// ask for.
+func advertiseModelCaps(body []byte, tenant *config.Tenant) []byte {
+	return advertiseContextLength(body, tenant.ContextLength, thinkingLevelsFor(tenant))
+}
+
+func advertiseContextLength(body []byte, ctx int, levels []string) []byte {
 	var doc map[string]any
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return body
@@ -547,6 +565,11 @@ func advertiseContextLength(body []byte, ctx int) []byte {
 		m["context_length"] = ctx
 		m["context_window"] = ctx
 		m["max_context_length"] = ctx
+		if len(levels) > 0 {
+			m["reasoning"] = true
+			m["thinking_levels"] = levels
+			m["reasoning_efforts"] = levels
+		}
 	}
 	out, err := json.Marshal(doc)
 	if err != nil {

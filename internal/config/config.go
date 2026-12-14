@@ -44,6 +44,15 @@ type Tenant struct {
 	Keys        []string `json:"keys"`         // client bearer tokens accepted for this tenant
 	UpstreamKey string   `json:"upstream_key"` // real provider key; supports ${ENV_VAR}
 	UserAgent   string   `json:"user_agent"`   // client identity sent upstream
+	// ThinkingLevels is advertised in /v1/models so a client that discovers models
+	// from the endpoint (instead of a local config file) learns which reasoning
+	// efforts the relay accepts. Empty means the default list.
+	ThinkingLevels []string `json:"thinking_levels"`
+	// Upstream, when set, overrides the global upstream for this tenant. It lets one
+	// shield front several providers, which is what pooling across suppliers needs:
+	// a tenant that runs out of quota can be pointed elsewhere without a second
+	// process, and cross-provider failover becomes possible.
+	Upstream string `json:"upstream"`
 	// Model, when set, replaces the model name in every translated request. Claude
 	// Code asks for claude-* models, which these relays do not serve.
 	Model        string            `json:"model"`
@@ -239,6 +248,7 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("tenant %q: at least one key is required", tenant.Name)
 		}
 		tenant.UpstreamKey = expand(tenant.UpstreamKey)
+		tenant.Upstream = strings.TrimRight(expand(tenant.Upstream), "/")
 		// Build the credential pool: upstream_keys when present, else the single
 		// upstream_key. Duplicates and empty entries are dropped so a failover
 		// attempt never retries the same credential twice.

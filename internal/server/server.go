@@ -405,7 +405,11 @@ func forwardableHeaders(in, out http.Header) {
 
 // do performs one upstream exchange. The caller owns the response body.
 func (s *Server) do(ctx context.Context, tenant *config.Tenant, key, method, path string, payload []byte, stream bool, clientHeaders http.Header) (*http.Response, error) {
-	target := s.cfg().Upstream + strings.TrimPrefix(path, "/v1")
+	base := s.cfg().Upstream
+	if tenant.Upstream != "" {
+		base = tenant.Upstream
+	}
+	target := base + strings.TrimPrefix(path, "/v1")
 	var body io.Reader
 	if len(payload) > 0 {
 		body = bytes.NewReader(payload)

@@ -382,3 +382,40 @@ func TestLoopDetectionIsNeverRetried(t *testing.T) {
 		t.Fatal("loop detection must not be classified retryable")
 	}
 }
+
+// The relay accepts reasoning.effort up to "max" but does not say so in its model
+// list, and the shield must not touch a reasoning field it forwards. Both are
+// pinned here: the advertised list, and the untouched body.
+func TestModelsAdvertiseThinkingLevels(t *testing.T) {
+	raw := []byte(`{"object":"list","data":[{"id":"gpt-6.3-astra","object":"model"}]}`)
+	tenant := &config.Tenant{Policy: config.Policy{ContextLength: 1050000}}
+	out := advertiseContextLength(raw, tenant.ContextLength, thinkingLevelsFor(tenant))
+	var doc map[string]any
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	m := doc["data"].([]any)[0].(map[string]any)
+	levels, _ := m["thinking_levels"].([]any)
+	if len(levels) != 6 || levels[5] != "max" {
+		t.Fatalf("thinking levels = %v", m["thinking_levels"])
+	}
+	if m["reasoning"] != true {
+		t.Fatal("model not marked as reasoning-capable")
+	}
+	if m["context_length"].(float64) != 1050000 {
+		t.Fatalf("context length = %v", m["context_length"])
+	}
+}
+
+func TestNormalizeKeepsReasoningField(t *testing.T) {
+	body := map[string]any{
+		"model":     "gpt-6.3-astra",
+		"input":     []any{map[string]any{"type": "message", "role": "user", "content": "hi"}},
+		"reasoning": map[string]any{"effort": "max", "summary": "auto"},
+	}
+	out, _ := turns.Normalize(body, turns.Responses)
+	r, ok := out["reasoning"].(map[string]any)
+	if !ok || r["effort"] != "max" {
+		t.Fatalf("reasoning was altered: %v", out["reasoning"])
+	}
+}
