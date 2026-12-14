@@ -1,0 +1,241 @@
+package turns
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func decode(t *testing.T, raw string) map[string]any {
+	t.Helper()
+	var body map[string]any
+	if err := json.Unmarshal([]byte(raw), &body); err != nil {
+		t.Fatalf("bad fixture: %v", err)
+	}
+	return body
+}
+
+func responsesBody(turns int, callsPerTurn int) map[string]any {
+	items := []any{
+		map[string]any{"type": "message", "role": "system", "content": []any{map[string]any{"type": "input_text", "text": "be brief"}}},
+		map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "fix the build"}}},
+	}
+	for turn := 0; turn < turns; turn++ {
+		items = append(items, map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": fmt.Sprintf("TXT-%03d-END", turn)}}})
+		for call := 0; call < callsPerTurn; call++ {
+			id := fmt.Sprintf("CALL-%03d-END-%d", turn, call)
+			items = append(items, map[string]any{"type": "function_call", "name": "bash", "call_id": id, "arguments": "{}"})
+			items = append(items, map[string]any{"type": "function_call_output", "call_id": id, "output": "ok"})
+		}
+		items = append(items, map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": fmt.Sprintf("USR-%03d-END", turn)}}})
+	}
+	return map[string]any{"model": "gpt-6.3-astra", "input": items, "store": true}
+}
+
+func TestAnalyzeCountsAssistantsAndCalls(t *testing.T) {
+	body := responsesBody(5, 3)
+	got := Analyze(body, Responses)
+	if got.Assistants != 5 {
+		t.Fatalf("assistants = %d, want 5", got.Assistants)
+	}
+	if got.Calls != 15 {
+		t.Fatalf("calls = %d, want 15", got.Calls)
+	}
+	if got.Turns != 20 {
+		t.Fatalf("turns = %d, want 20", got.Turns)
+	}
+}
+
+func TestAnalyzeChatCompletions(t *testing.T) {
+	body := decode(t, `{"messages":[
+		{"role":"system","content":"be brief"},
+		{"role":"user","content":"go"},
+		{"role":"assistant","content":"","tool_calls":[{"id":"a"},{"id":"b"}]},
+		{"role":"tool","content":"ok","tool_call_id":"a"},
+		{"role":"tool","content":"ok","tool_call_id":"b"},
+		{"role":"assistant","content":"done"}
+	]}`)
+	got := Analyze(body, Chat)
+	if got.Turns != 4 { // 2 assistant blocks + 2 tool calls
+		t.Fatalf("turns = %d, want 4", got.Turns)
+	}
+}
+
+func TestFoldIsLossless(t *testing.T) {
+	body := responsesBody(20, 3)
+	res, ok := Fold(body, Responses, 30, 8)
+	if !ok {
+		t.Fatal("expected a fold")
+	}
+	if res.After.Turns > 30 {
+		t.Fatalf("after fold turns = %d, want <= 30", res.After.Turns)
+	}
+
+	// Every marker from the original conversation must survive the fold.
+	flat := flatten(res.Body["input"])
+	for turn := 0; turn < 20; turn++ {
+		want := []string{
+			fmt.Sprintf("TXT-%03d-END", turn),    // assistant text
+			fmt.Sprintf("CALL-%03d-END-0", turn), // tool call id
+			fmt.Sprintf("USR-%03d-END", turn),    // user message
+		}
+		for _, needle := range want {
+			if !strings.Contains(flat, needle) {
+				t.Fatalf("folded request lost %q", needle)
+			}
+		}
+	}
+	if !res.Lossless {
+		t.Fatal("fold must be flagged lossless")
+	}
+}
+
+func TestFoldKeepsLargeToolOutputVerbatim(t *testing.T) {
+	big := strings.Repeat("ABCDEFGHIJ", 10_000) // 100 KB single tool result
+	items := []any{map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "go"}}}}
+	for turn := 0; turn < 40; turn++ {
+		id := fmt.Sprintf("call_%d", turn)
+		out := "ok"
+		if turn == 0 {
+			out = big
+		}
+		items = append(items,
+			map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": fmt.Sprintf("step %d", turn)}}},
+			map[string]any{"type": "function_call", "name": "bash", "call_id": id, "arguments": `{"cmd":"cat big.txt"}`},
+			map[string]any{"type": "function_call_output", "call_id": id, "output": out},
+			map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": fmt.Sprintf("next %d", turn)}}},
+		)
+	}
+	body := map[string]any{"model": "m", "input": items}
+	res, ok := Fold(body, Responses, 20, 4)
+	if !ok {
+		t.Fatal("expected a fold")
+	}
+	flat := flatten(res.Body["input"])
+	if !strings.Contains(flat, big) {
+		t.Fatalf("large tool output was truncated: kept %d of %d bytes", len(flat), len(big))
+	}
+}
+
+func TestRepeatedFoldsDoNotDuplicateOrLose(t *testing.T) {
+	body := responsesBody(30, 2)
+	res, ok := Fold(body, Responses, 30, 6)
+	if !ok {
+		t.Fatal("first fold expected")
+	}
+	for i := 0; i < 3; i++ {
+		again, ok := Fold(res.Body, Responses, 24, 4)
+		if !ok {
+			break
+		}
+		res = again
+	}
+	flat := flatten(res.Body["input"])
+	for turn := 0; turn < 30; turn++ {
+		needle := fmt.Sprintf("USR-%03d-END", turn)
+		if got := strings.Count(flat, needle); got != 1 {
+			t.Fatalf("%q appears %d times, want exactly 1", needle, got)
+		}
+	}
+}
+
+func TestFoldKeepsImages(t *testing.T) {
+	items := []any{
+		map[string]any{"type": "message", "role": "user", "content": []any{
+			map[string]any{"type": "input_text", "text": "look at this"},
+			map[string]any{"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+		}},
+	}
+	for turn := 0; turn < 30; turn++ {
+		items = append(items,
+			map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": fmt.Sprintf("s%d", turn)}}},
+			map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": fmt.Sprintf("n%d", turn)}}},
+		)
+	}
+	res, ok := Fold(map[string]any{"input": items}, Responses, 15, 4)
+	if !ok {
+		t.Fatal("expected a fold")
+	}
+	raw, _ := json.Marshal(res.Body["input"])
+	if !strings.Contains(string(raw), "data:image/png;base64,AAAA") {
+		t.Fatal("image part was dropped during fold")
+	}
+}
+
+func TestFoldChatProtocol(t *testing.T) {
+	messages := []any{map[string]any{"role": "system", "content": "be brief"}}
+	for i := 0; i < 30; i++ {
+		messages = append(messages,
+			map[string]any{"role": "user", "content": fmt.Sprintf("ask %d", i)},
+			map[string]any{"role": "assistant", "content": fmt.Sprintf("answer %d", i)},
+		)
+	}
+	body := map[string]any{"model": "x", "messages": messages}
+	res, ok := Fold(body, Chat, 20, 6)
+	if !ok {
+		t.Fatal("expected a fold")
+	}
+	if res.After.Turns > 20 {
+		t.Fatalf("after = %d, want <= 20", res.After.Turns)
+	}
+}
+
+func TestFoldNoopWhenShort(t *testing.T) {
+	body := responsesBody(1, 1)
+	if _, ok := Fold(body, Responses, 50, 10); ok {
+		t.Fatal("short conversation must not be folded")
+	}
+}
+
+func TestNormalizeHoistsInstructions(t *testing.T) {
+	body := decode(t, `{"store":true,"previous_response_id":"resp_1","input":[
+		{"type":"message","role":"system","content":[{"type":"input_text","text":"rule one"}]},
+		{"type":"message","role":"developer","content":[{"type":"input_text","text":"rule two"}]},
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}
+	]}`)
+	out, changed := Normalize(body, Responses)
+	if !changed {
+		t.Fatal("expected changes")
+	}
+	if out["store"] != false {
+		t.Fatal("store must be false")
+	}
+	if _, exists := out["previous_response_id"]; exists {
+		t.Fatal("previous_response_id must be dropped")
+	}
+	if got := str(out, "instructions"); !strings.Contains(got, "rule one") || !strings.Contains(got, "rule two") {
+		t.Fatalf("instructions = %q", got)
+	}
+	if n := len(asSlice(out["input"])); n != 1 {
+		t.Fatalf("input length = %d, want 1", n)
+	}
+}
+
+func TestLimitError(t *testing.T) {
+	cases := []struct {
+		status int
+		body   string
+		want   bool
+		limit  int
+	}{
+		{400, `{"error":{"code":"session_turn_limit_exceeded","message":"reached 100 model turns"}}`, true, 100},
+		{400, `{"error":{"message":"当前会话模型已回复 100 轮"}}`, true, 100},
+		{400, `{"error":{"message":"bad request: unknown tool"}}`, false, 0},
+		{200, `{"error":{"message":"reached 100 model turns"}}`, false, 0},
+	}
+	for _, tc := range cases {
+		limit, ok := LimitError(tc.status, []byte(tc.body))
+		if ok != tc.want {
+			t.Fatalf("body %q: ok = %v, want %v", tc.body, ok, tc.want)
+		}
+		if tc.want && limit != tc.limit {
+			t.Fatalf("body %q: limit = %d, want %d", tc.body, limit, tc.limit)
+		}
+	}
+}
+
+func flatten(v any) string {
+	raw, _ := json.Marshal(v)
+	return string(raw)
+}

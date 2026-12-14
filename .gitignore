@@ -1,0 +1,16 @@
+# build output
+/turnshield
+/dist/
+
+# real configuration and secrets — never commit these
+config.json
+.env
+*.env
+*.pem
+*.key
+
+# editor / OS noise
+.DS_Store
+*.swp
+.idea/
+.vscode/

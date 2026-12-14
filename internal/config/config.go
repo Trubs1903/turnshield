@@ -1,0 +1,194 @@
+// Package config loads TurnShield's tenant and policy configuration.
+//
+// The file is plain JSON so the binary has no external dependencies and can be
+// dropped onto any Linux box, container or PaaS without a build toolchain.
+package config
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// Policy is the turn budget applied to one tenant. Zero values fall back to the
+// process defaults, which themselves fall back to the built-in defaults.
+type Policy struct {
+	Cap            int   `json:"cap"`              // provider's hard turn limit (100 on XingChi)
+	Hard           int   `json:"hard"`             // fold before the request reaches this many turns
+	Target         int   `json:"target"`           // turns kept after a fold
+	KeepTurns      int   `json:"keep_turns"`       // recent turns kept verbatim after a fold
+	RetryOnLimit   *bool `json:"retry_on_limit"`   // fold deeper and retry once when upstream refuses
+	MaxInputTokens int   `json:"max_input_tokens"` // 0 disables the token budget mode
+	// CacheKey selects prompt_cache_key handling: "preserve" (default) keeps what
+	// the client sent; "derive" adds a stable key when the client sends none.
+	CacheKey string `json:"cache_key"`
+}
+
+// Tenant is one API consumer of the shield.
+type Tenant struct {
+	Name         string            `json:"name"`
+	Keys         []string          `json:"keys"`          // client bearer tokens accepted for this tenant
+	UpstreamKey  string            `json:"upstream_key"`  // real provider key; supports ${ENV_VAR}
+	UserAgent    string            `json:"user_agent"`    // client identity sent upstream
+	ExtraHeaders map[string]string `json:"extra_headers"` // optional extra upstream headers
+	RPM          int               `json:"rpm"`           // requests per minute, 0 = unlimited
+	MaxInFlight  int               `json:"max_in_flight"`
+	Policy
+}
+
+// File is the on-disk configuration.
+type File struct {
+	Listen   string `json:"listen"`
+	Upstream string `json:"upstream"`
+	// UpstreamTimeout caps a single upstream exchange (connect + headers + body).
+	UpstreamTimeout string   `json:"upstream_timeout"`
+	AdminToken      string   `json:"admin_token"`
+	Defaults        Policy   `json:"defaults"`
+	Tenants         []Tenant `json:"tenants"`
+}
+
+// Config is the validated runtime configuration.
+type Config struct {
+	Listen          string
+	Upstream        string
+	UpstreamTimeout time.Duration
+	AdminToken      string
+	Defaults        Policy
+	Tenants         []Tenant
+}
+
+var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+func expand(value string) string {
+	return envRef.ReplaceAllStringFunc(value, func(match string) string {
+		return os.Getenv(match[2 : len(match)-1])
+	})
+}
+
+func (p *Policy) applyDefaults(d Policy) {
+	if p.Cap <= 0 {
+		p.Cap = d.Cap
+	}
+	if p.Cap <= 0 {
+		p.Cap = 100
+	}
+	if p.Hard <= 0 {
+		p.Hard = d.Hard
+	}
+	if p.Hard <= 0 {
+		p.Hard = p.Cap - 20
+	}
+	if p.Hard > p.Cap {
+		p.Hard = p.Cap
+	}
+	if p.Target <= 0 {
+		p.Target = d.Target
+	}
+	if p.Target <= 0 {
+		p.Target = p.Cap * 45 / 100
+	}
+	if p.Target >= p.Cap {
+		p.Target = p.Cap - 1
+	}
+	if p.KeepTurns <= 0 {
+		p.KeepTurns = d.KeepTurns
+	}
+	if p.KeepTurns <= 0 {
+		p.KeepTurns = 30
+	}
+	if p.KeepTurns > p.Target {
+		p.KeepTurns = p.Target
+	}
+	if p.RetryOnLimit == nil {
+		p.RetryOnLimit = d.RetryOnLimit
+	}
+	if p.RetryOnLimit == nil {
+		yes := true
+		p.RetryOnLimit = &yes
+	}
+	if p.MaxInputTokens == 0 {
+		p.MaxInputTokens = d.MaxInputTokens
+	}
+}
+
+// Load reads, expands and validates the configuration file.
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	var file File
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&file); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+
+	cfg := &Config{
+		Listen:     file.Listen,
+		Upstream:   strings.TrimRight(expand(file.Upstream), "/"),
+		AdminToken: expand(file.AdminToken),
+		Defaults:   file.Defaults,
+	}
+	if cfg.Listen == "" {
+		cfg.Listen = ":8788"
+	}
+	if cfg.Upstream == "" {
+		return nil, fmt.Errorf("upstream is required")
+	}
+	cfg.UpstreamTimeout = 10 * time.Minute
+	if file.UpstreamTimeout != "" {
+		parsed, err := time.ParseDuration(file.UpstreamTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("upstream_timeout: %w", err)
+		}
+		cfg.UpstreamTimeout = parsed
+	}
+	cfg.Defaults.applyDefaults(Policy{})
+
+	seen := map[string]string{}
+	for i := range file.Tenants {
+		tenant := file.Tenants[i]
+		if tenant.Name == "" {
+			return nil, fmt.Errorf("tenant %d: name is required", i)
+		}
+		if len(tenant.Keys) == 0 {
+			return nil, fmt.Errorf("tenant %q: at least one key is required", tenant.Name)
+		}
+		tenant.UpstreamKey = expand(tenant.UpstreamKey)
+		if tenant.UpstreamKey == "" {
+			return nil, fmt.Errorf("tenant %q: upstream_key is empty (env var missing?)", tenant.Name)
+		}
+		if tenant.UserAgent == "" {
+			tenant.UserAgent = "opencode/2.4.4"
+		}
+		tenant.Policy.applyDefaults(cfg.Defaults)
+		for _, key := range tenant.Keys {
+			key = expand(key)
+			if other, exists := seen[key]; exists {
+				return nil, fmt.Errorf("key %q used by tenants %q and %q", key, other, tenant.Name)
+			}
+			seen[key] = tenant.Name
+		}
+		cfg.Tenants = append(cfg.Tenants, tenant)
+	}
+	if len(cfg.Tenants) == 0 {
+		return nil, fmt.Errorf("at least one tenant is required")
+	}
+	return cfg, nil
+}
+
+// Lookup resolves a client bearer token to a tenant.
+func (c *Config) Lookup(token string) (*Tenant, bool) {
+	for i := range c.Tenants {
+		for _, key := range c.Tenants[i].Keys {
+			if expand(key) == token {
+				return &c.Tenants[i], true
+			}
+		}
+	}
+	return nil, false
+}

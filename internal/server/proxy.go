@@ -1,0 +1,351 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/local/turnshield/internal/config"
+	"github.com/local/turnshield/internal/turns"
+	"github.com/local/turnshield/internal/usage"
+)
+
+// Version is reported in responses and logs.
+const Version = "1.0.0"
+
+// handleProxy is the core path: authenticate, keep the request under the turn
+// cap, forward it, and recover once if the provider still refuses.
+func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	proto := turns.DetectProtocol(r.URL.Path)
+	status := http.StatusBadGateway
+	var tenant *config.Tenant
+	before, after, folded, retried := 0, 0, 0, false
+	transcriptChars, lossless, cacheKeySet := 0, false, false
+
+	defer func() {
+		if status >= 400 && status != 499 && tenant != nil {
+			s.tenantStatsFor(tenant.Name).Errors.Add(1)
+		}
+		s.metrics.Counter("turnshield_requests_total", map[string]string{
+			"tenant": tenantName(tenant), "protocol": proto.String(),
+			"status": strconv.Itoa(status),
+		}).Add(1)
+		s.log.Info("request",
+			"rid", r.Header.Get("X-Request-Id"),
+			"tenant", tenantName(tenant), "path", r.URL.Path, "protocol", proto.String(),
+			"status", status, "turns_before", before, "turns_after", after,
+			"folded_turns", folded, "retried", retried,
+			"transcript_chars", transcriptChars, "lossless", lossless, "cache_key_set", cacheKeySet,
+			"duration_ms", time.Since(started).Milliseconds(),
+		)
+	}()
+
+	token := bearer(r)
+	if token == "" {
+		status = http.StatusUnauthorized
+		writeError(w, status, "missing_key", "provide a TurnShield key as a bearer token")
+		return
+	}
+	tenant, ok := s.cfg().Lookup(token)
+	if !ok {
+		status = http.StatusUnauthorized
+		writeError(w, status, "invalid_key", "unknown TurnShield key")
+		return
+	}
+
+	tstats := s.tenantStatsFor(tenant.Name)
+	tstats.Requests.Add(1)
+	release, ok := s.limiterFor(tenant.Name).acquire()
+	if !ok {
+		status = http.StatusTooManyRequests
+		w.Header().Set("Retry-After", "1")
+		writeError(w, status, "rate_limited", "tenant rate limit reached, retry shortly")
+		return
+	}
+	defer release()
+
+	raw := []byte{}
+	if r.Body != nil {
+		var readErr error
+		raw, readErr = io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+		if readErr != nil {
+			status = http.StatusRequestEntityTooLarge
+			writeError(w, status, "body_too_large", "request body exceeds 64 MiB")
+			return
+		}
+	}
+	// GET and other bodyless calls (model listing, health probes) pass straight through.
+	if len(raw) == 0 || r.Method != http.MethodPost {
+		status = s.forwardRaw(w, r, tenant, proto, raw, &retried)
+		return
+	}
+
+	// Only JSON objects are folded. Anything else is forwarded byte for byte so
+	// the shield can never corrupt an unknown payload.
+	body, err := decodeObject(raw)
+	if err != nil {
+		status = s.forwardRaw(w, r, tenant, proto, raw, &retried)
+		return
+	}
+
+	policy := tenant.Policy
+	body, _ = turns.Normalize(body, proto)
+	body, cacheKeySet = turns.ApplyCacheKey(body, proto, tenant.Name, policy.CacheKey)
+	stats := turns.Analyze(body, proto)
+	before = stats.Turns
+
+	limit := policy.Target
+	overTokens := policy.MaxInputTokens > 0 && stats.EstimateTokens() > policy.MaxInputTokens
+	if overTokens && limit > 10 {
+		// Token budget mode: fold harder than the turn policy would, because the
+		// limit being hit is context size rather than turn count.
+		limit = limit / 2
+		if limit < 10 {
+			limit = 10
+		}
+	}
+	if wantFold(stats, policy) || overTokens {
+		if res, ok := turns.Fold(body, proto, limit, policy.KeepTurns); ok {
+			body = res.Body
+			folded += res.FoldedTurns
+			transcriptChars += res.Transcript
+			lossless = res.Lossless
+			tstats.Folds.Add(1)
+			tstats.FoldedTurns.Add(int64(res.FoldedTurns))
+			tstats.TranscriptChars.Add(int64(res.Transcript))
+			s.metrics.Counter("turnshield_transcript_chars_total", map[string]string{"tenant": tenant.Name}).Add(int64(res.Transcript))
+			s.metrics.Counter("turnshield_folds_total", map[string]string{"tenant": tenant.Name}).Add(1)
+			s.metrics.Counter("turnshield_folded_turns_total", map[string]string{"tenant": tenant.Name}).Add(int64(res.FoldedTurns))
+		}
+	}
+	after = turns.Analyze(body, proto).Turns
+
+	payload, err := encode(body)
+	if err != nil {
+		status = http.StatusInternalServerError
+		writeError(w, status, "encode_failed", err.Error())
+		return
+	}
+
+	resp, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), payload, wantsStream(r))
+	if err != nil {
+		if r.Context().Err() != nil {
+			// The client hung up (timeouts, cancelled turn): not an upstream fault.
+			status = 499
+			return
+		}
+		status = http.StatusBadGateway
+		writeError(w, status, "upstream_unreachable", err.Error())
+		return
+	}
+
+	if resp.StatusCode >= 400 && policy.RetryOnLimit != nil && *policy.RetryOnLimit {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if _, isLimit := turns.LimitError(resp.StatusCode, errBody); isLimit {
+			// The provider counts differently than we do (or its cap is lower):
+			// fold deeper and retry exactly once.
+			deeper := policy.Target / 2
+			if deeper < 10 {
+				deeper = 10
+			}
+			keep := policy.KeepTurns
+			if keep > 6 {
+				keep = 6
+			}
+			if res, okFold := turns.Fold(body, proto, deeper, keep); okFold {
+				folded += res.FoldedTurns
+				transcriptChars += res.Transcript
+				tstats.Folds.Add(1)
+				tstats.TranscriptChars.Add(int64(res.Transcript))
+				lossless = res.Lossless
+				after = turns.Analyze(res.Body, proto).Turns
+				if retryPayload, err := encode(res.Body); err == nil {
+					s.metrics.Counter("turnshield_retries_total", map[string]string{"tenant": tenant.Name}).Add(1)
+					tstats.Retries.Add(1)
+					retried = true
+					if retryResp, retryErr := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), retryPayload, wantsStream(r)); retryErr == nil {
+						resp = retryResp
+					} else {
+						resp = &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"upstream unreachable on retry"}}`))}
+					}
+				}
+			}
+		} else {
+			resp = &http.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: io.NopCloser(strings.NewReader(string(errBody)))}
+		}
+	}
+	defer resp.Body.Close()
+
+	status = resp.StatusCode
+	copyUpstreamHeaders(w.Header(), resp.Header)
+	w.Header().Set("X-TurnShield-Version", Version)
+	w.Header().Set("X-TurnShield-Turns", strconv.Itoa(after))
+	w.Header().Set("X-TurnShield-Folded", strconv.Itoa(folded))
+	if lossless {
+		w.Header().Set("X-TurnShield-Lossless", "1")
+	}
+	if retried {
+		w.Header().Set("X-TurnShield-Retry", "1")
+	}
+	w.WriteHeader(status)
+
+	var capture captureBuffer
+	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		flushCopy(w, resp.Body, &capture)
+		recordUsage(s, tenant, tstats, capture.Bytes(), true, &before, &after, r)
+		return
+	}
+	_, _ = io.Copy(io.MultiWriter(w, &capture), resp.Body)
+	recordUsage(s, tenant, tstats, capture.Bytes(), false, &before, &after, r)
+}
+
+// recordUsage extracts prompt-cache accounting from a response and publishes it.
+func recordUsage(s *Server, tenant *config.Tenant, tstats *tenantStats, payload []byte, stream bool, before, after *int, r *http.Request) {
+	var report usage.Report
+	if stream {
+		report = usage.FromSSE(payload)
+	} else {
+		report = usage.FromJSON(payload)
+	}
+	if !report.Found {
+		return
+	}
+	tstats.PromptTokens.Add(int64(report.PromptTokens))
+	tstats.CachedTokens.Add(int64(report.CachedTokens))
+	tstats.OutputTokens.Add(int64(report.OutputTokens))
+	s.metrics.Counter("turnshield_prompt_tokens_total", map[string]string{"tenant": tenant.Name}).Add(int64(report.PromptTokens))
+	s.metrics.Counter("turnshield_cache_read_tokens_total", map[string]string{"tenant": tenant.Name}).Add(int64(report.CachedTokens))
+	s.metrics.Counter("turnshield_completion_tokens_total", map[string]string{"tenant": tenant.Name}).Add(int64(report.OutputTokens))
+	s.log.Info("usage",
+		"rid", r.Header.Get("X-Request-Id"), "tenant", tenant.Name,
+		"prompt_tokens", report.PromptTokens, "cached_tokens", report.CachedTokens,
+		"cache_hit", report.HitRatio(), "output_tokens", report.OutputTokens,
+		"turns_before", *before, "turns_after", *after,
+	)
+}
+
+// captureBuffer keeps the last bytes of a response so usage can be parsed
+// without buffering a whole stream.
+type captureBuffer struct {
+	buf bytes.Buffer
+}
+
+const captureLimit = 256 << 10
+
+func (c *captureBuffer) Write(p []byte) (int, error) {
+	c.buf.Write(p)
+	if c.buf.Len() > captureLimit {
+		trimmed := c.buf.Bytes()[c.buf.Len()-captureLimit/2:]
+		kept := append([]byte(nil), trimmed...)
+		c.buf.Reset()
+		c.buf.Write(kept)
+	}
+	return len(p), nil
+}
+
+func (c *captureBuffer) Bytes() []byte { return c.buf.Bytes() }
+
+// forwardRaw proxies a body the shield does not understand.
+func (s *Server) forwardRaw(w http.ResponseWriter, r *http.Request, tenant *config.Tenant, proto turns.Protocol, raw []byte, retried *bool) int {
+	resp, err := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, wantsStream(r))
+	if err != nil {
+		if r.Context().Err() != nil {
+			return 499
+		}
+		writeError(w, http.StatusBadGateway, "upstream_unreachable", err.Error())
+		return http.StatusBadGateway
+	}
+	defer resp.Body.Close()
+	copyUpstreamHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		flushCopy(w, resp.Body, nil)
+		return resp.StatusCode
+	}
+	_, _ = io.Copy(w, resp.Body)
+	return resp.StatusCode
+}
+
+func wantFold(stats turns.Stats, policy config.Policy) bool {
+	return stats.Turns >= policy.Hard
+}
+
+// overBudget reports whether the request exceeds a tenant's context budget.
+func overBudget(stats turns.Stats, policy config.Policy) bool {
+	return policy.MaxInputTokens > 0 && stats.EstimateTokens() > policy.MaxInputTokens
+}
+
+func wantsStream(r *http.Request) bool {
+	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+		return true
+	}
+	return false
+}
+
+// flushCopy streams without buffering so SSE tokens reach the client immediately.
+func flushCopy(w http.ResponseWriter, body io.Reader, tee io.Writer) {
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			if tee != nil {
+				_, _ = tee.Write(buf[:n])
+			}
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// transientStatus lists upstream answers worth one automatic retry.
+var transientStatus = map[int]bool{
+	429: true, 500: true, 502: true, 503: true, 504: true, 529: true,
+}
+
+// withTransientRetry retries a single time on network errors and on upstream
+// overload, which keeps long agent turns alive across short provider hiccups.
+func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool) (*http.Response, error) {
+	resp, err := s.do(ctx, tenant, method, path, payload, stream)
+	if err != nil {
+		s.metrics.Counter("turnshield_transient_retries_total", map[string]string{"tenant": tenant.Name, "reason": "network"}).Add(1)
+		select {
+		case <-time.After(250 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return s.do(ctx, tenant, method, path, payload, stream)
+	}
+	if !transientStatus[resp.StatusCode] {
+		return resp, nil
+	}
+	s.metrics.Counter("turnshield_transient_retries_total", map[string]string{"tenant": tenant.Name, "reason": "status"}).Add(1)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+	select {
+	case <-time.After(500 * time.Millisecond):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return s.do(ctx, tenant, method, path, payload, stream)
+}
+
+func tenantName(t *config.Tenant) string {
+	if t == nil {
+		return "anonymous"
+	}
+	return t.Name
+}

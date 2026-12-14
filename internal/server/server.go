@@ -1,0 +1,319 @@
+// Package server is TurnShield's HTTP front end: it authenticates a tenant,
+// keeps the request under the provider's per-request turn cap, proxies it, and
+// exposes health and metrics endpoints.
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/local/turnshield/internal/config"
+	"github.com/local/turnshield/internal/metrics"
+)
+
+const maxBodyBytes = 64 << 20
+
+var hopHeaders = map[string]bool{
+	"connection":          true,
+	"keep-alive":          true,
+	"proxy-authenticate":  true,
+	"proxy-authorization": true,
+	"te":                  true,
+	"trailer":             true,
+	"transfer-encoding":   true,
+	"upgrade":             true,
+	"content-length":      true,
+	"content-encoding":    true,
+}
+
+// Server is the shield.
+type Server struct {
+	cfgPtr   atomic.Pointer[config.Config]
+	client   *http.Client
+	metrics  *metrics.Registry
+	log      *slog.Logger
+	mu       sync.RWMutex
+	limiters map[string]*limiter
+	stats    map[string]*tenantStats
+	inflight atomic.Int64
+	started  time.Time
+}
+
+// tenantStats are per-tenant counters shown by /admin/stats.
+type tenantStats struct {
+	Requests        atomic.Int64
+	Folds           atomic.Int64
+	FoldedTurns     atomic.Int64
+	Retries         atomic.Int64
+	Errors          atomic.Int64
+	TranscriptChars atomic.Int64
+	PromptTokens    atomic.Int64
+	CachedTokens    atomic.Int64
+	OutputTokens    atomic.Int64
+}
+
+func (s *Server) cfg() *config.Config { return s.cfgPtr.Load() }
+
+func (s *Server) tenantStatsFor(name string) *tenantStats {
+	s.mu.RLock()
+	st, ok := s.stats[name]
+	s.mu.RUnlock()
+	if ok {
+		return st
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st, ok := s.stats[name]; ok {
+		return st
+	}
+	st = &tenantStats{}
+	s.stats[name] = st
+	return st
+}
+
+func (s *Server) limiterFor(name string) *limiter {
+	s.mu.RLock()
+	l, ok := s.limiters[name]
+	s.mu.RUnlock()
+	if ok {
+		return l
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if l, ok := s.limiters[name]; ok {
+		return l
+	}
+	l = newLimiter(0, 0)
+	s.limiters[name] = l
+	return l
+}
+
+// Reload swaps in a validated configuration without dropping in-flight work.
+func (s *Server) Reload(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	s.cfgPtr.Store(cfg)
+	s.client.Timeout = cfg.UpstreamTimeout
+	s.mu.Lock()
+	for i := range cfg.Tenants {
+		t := &cfg.Tenants[i]
+		s.limiters[t.Name] = newLimiter(t.RPM, t.MaxInFlight)
+	}
+	s.mu.Unlock()
+	s.log.Info("config reloaded", "tenants", len(cfg.Tenants), "upstream", cfg.Upstream)
+}
+
+// New builds a server for the given configuration.
+func New(cfg *config.Config, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	s := &Server{
+		metrics:  metrics.New(),
+		log:      logger,
+		limiters: map[string]*limiter{},
+		stats:    map[string]*tenantStats{},
+		started:  time.Now(),
+	}
+	s.cfgPtr.Store(cfg)
+	s.client = &http.Client{
+		Timeout: cfg.UpstreamTimeout,
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			MaxIdleConns:          256,
+			MaxIdleConnsPerHost:   64,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ExpectContinueTimeout: time.Second,
+			ResponseHeaderTimeout: 5 * time.Minute,
+		},
+	}
+	for i := range cfg.Tenants {
+		t := &cfg.Tenants[i]
+		s.limiters[t.Name] = newLimiter(t.RPM, t.MaxInFlight)
+	}
+	s.metrics.Histogram("turnshield_upstream_seconds", []float64{0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120})
+	return s
+}
+
+// Handler returns the router.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	// Every /v1 endpoint is proxied, including ones added upstream later.
+	mux.HandleFunc("/v1/", s.handleProxy)
+	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /readyz", s.handleHealth)
+	mux.HandleFunc("GET /metrics", s.handleMetrics)
+	mux.HandleFunc("GET /admin/tenants", s.handleAdminTenants)
+	mux.HandleFunc("GET /admin/stats", s.handleAdminStats)
+	mux.HandleFunc("GET /admin/ui", s.handleAdminUI)
+	mux.HandleFunc("/", s.handleNotFound)
+	return s.withRecovery(mux)
+}
+
+func (s *Server) withRecovery(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Request-Id") == "" {
+			buf := make([]byte, 8)
+			if _, err := rand.Read(buf); err == nil {
+				r.Header.Set("X-Request-Id", hex.EncodeToString(buf))
+			}
+		}
+		w.Header().Set("X-Request-Id", r.Header.Get("X-Request-Id"))
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.log.Error("panic serving request", "path", r.URL.Path, "panic", fmt.Sprint(rec))
+				writeJSON(w, http.StatusInternalServerError, map[string]any{
+					"error": map[string]any{"type": "turnshield_panic", "message": "internal error"},
+				})
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]any{"error": map[string]any{
+		"type": code, "code": code, "message": message,
+	}})
+}
+
+func (s *Server) handleNotFound(w http.ResponseWriter, r *http.Request) {
+	writeError(w, http.StatusNotFound, "not_found", "unknown endpoint: "+r.URL.Path)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "ok",
+		"uptime_s": int64(time.Since(s.started).Seconds()),
+		"tenants":  len(s.cfg().Tenants),
+		"inflight": s.inflight.Load(),
+	})
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	s.metrics.WriteTo(w)
+}
+
+func (s *Server) handleAdminTenants(w http.ResponseWriter, r *http.Request) {
+	if s.cfg().AdminToken == "" || bearer(r) != s.cfg().AdminToken {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "admin token required")
+		return
+	}
+	type view struct {
+		Name       string `json:"name"`
+		Cap        int    `json:"cap"`
+		Hard       int    `json:"hard"`
+		Target     int    `json:"target"`
+		KeepTurns  int    `json:"keep_turns"`
+		RPM        int    `json:"rpm"`
+		RetryLimit bool   `json:"retry_on_limit"`
+	}
+	out := make([]view, 0, len(s.cfg().Tenants))
+	for _, t := range s.cfg().Tenants {
+		p := t.Policy
+		out = append(out, view{
+			Name: t.Name, Cap: p.Cap, Hard: p.Hard, Target: p.Target,
+			KeepTurns: p.KeepTurns, RPM: t.RPM,
+			RetryLimit: p.RetryOnLimit != nil && *p.RetryOnLimit,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tenants": out})
+}
+
+func bearer(r *http.Request) string {
+	auth := r.Header.Get("Authorization")
+	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	if key := r.Header.Get("x-api-key"); key != "" {
+		return strings.TrimSpace(key)
+	}
+	return ""
+}
+
+var errNoJSON = errors.New("body is not a JSON object")
+
+func decodeObject(raw []byte) (map[string]any, error) {
+	var probe any
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return nil, err
+	}
+	obj, ok := probe.(map[string]any)
+	if !ok {
+		return nil, errNoJSON
+	}
+	return obj, nil
+}
+
+func encode(obj map[string]any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(obj); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+// do performs one upstream exchange. The caller owns the response body.
+func (s *Server) do(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool) (*http.Response, error) {
+	target := s.cfg().Upstream + strings.TrimPrefix(path, "/v1")
+	var body io.Reader
+	if len(payload) > 0 {
+		body = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tenant.UpstreamKey)
+	req.Header.Set("User-Agent", tenant.UserAgent)
+	req.Header.Set("Accept", "application/json")
+	if stream {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	for k, v := range tenant.ExtraHeaders {
+		req.Header.Set(k, v)
+	}
+	started := time.Now()
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	s.metrics.Histogram("turnshield_upstream_seconds", nil).Observe(time.Since(started).Seconds())
+	return resp, nil
+}
+
+func copyUpstreamHeaders(dst, src http.Header) {
+	for key, values := range src {
+		if hopHeaders[strings.ToLower(key)] {
+			continue
+		}
+		for _, value := range values {
+			dst.Add(key, value)
+		}
+	}
+}

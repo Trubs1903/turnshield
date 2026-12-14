@@ -1,0 +1,29 @@
+{
+  "listen": ":8788",
+  "upstream": "https://api.xingchiapi.com/v1",
+  "upstream_timeout": "10m",
+  "admin_token": "${TURNSHIELD_ADMIN_TOKEN}",
+  "defaults": {
+    "cap": 100,
+    "hard": 80,
+    "target": 45,
+    "keep_turns": 30,
+    "retry_on_limit": true,
+    "max_input_tokens": 0,
+    "cache_key": "preserve"
+  },
+  "tenants": [
+    {
+      "name": "hermes",
+      "keys": ["${TURNSHIELD_KEY_HERMES}"],
+      "upstream_key": "${XINGCHI_API_KEY}",
+      "user_agent": "opencode/2.4.4",
+      "rpm": 240,
+      "max_in_flight": 8,
+      "extra_headers": {
+        "Originator": "codex_cli_rs",
+        "OpenAI-Beta": "responses=experimental"
+      }
+    }
+  ]
+}
