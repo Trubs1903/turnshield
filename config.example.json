@@ -1,5 +1,5 @@
 {
-  "listen": ":8788",
+  "listen": "127.0.0.1:8788",
   "upstream": "https://api.xingchiapi.com/v1",
   "upstream_timeout": "10m",
   "admin_token": "${TURNSHIELD_ADMIN_TOKEN}",
@@ -17,13 +17,9 @@
       "name": "hermes",
       "keys": ["${TURNSHIELD_KEY_HERMES}"],
       "upstream_key": "${XINGCHI_API_KEY}",
-      "user_agent": "opencode/2.4.4",
+      "user_agent": "",
       "rpm": 240,
-      "max_in_flight": 8,
-      "extra_headers": {
-        "Originator": "codex_cli_rs",
-        "OpenAI-Beta": "responses=experimental"
-      }
+      "max_in_flight": 8
     }
   ]
 }

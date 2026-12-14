@@ -212,8 +212,24 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleMetrics exposes Prometheus text. Loopback callers (the normal scraper)
+// need no token; anything arriving from the network must present the admin token.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if !isLoopback(r.RemoteAddr) && !s.adminAuthorized(r) {
+		writeError(w, http.StatusForbidden, "metrics_restricted",
+			"metrics are limited to loopback; scrape through the proxy or send the admin token")
+		return
+	}
 	s.metrics.WriteTo(w)
+}
+
+func isLoopback(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (s *Server) handleAdminTenants(w http.ResponseWriter, r *http.Request) {
@@ -278,7 +294,7 @@ func encode(obj map[string]any) ([]byte, error) {
 }
 
 // do performs one upstream exchange. The caller owns the response body.
-func (s *Server) do(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool) (*http.Response, error) {
+func (s *Server) do(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool, clientUA string) (*http.Response, error) {
 	target := s.cfg().Upstream + strings.TrimPrefix(path, "/v1")
 	var body io.Reader
 	if len(payload) > 0 {
@@ -290,7 +306,16 @@ func (s *Server) do(ctx context.Context, tenant *config.Tenant, method, path str
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+tenant.UpstreamKey)
-	req.Header.Set("User-Agent", tenant.UserAgent)
+	// Identity honesty: by default the client's own User-Agent is forwarded
+	// unchanged. TurnShield never impersonates another vendor's client.
+	agent := tenant.UserAgent
+	if agent == "" {
+		agent = clientUA
+	}
+	if agent == "" {
+		agent = "turnshield/" + Version
+	}
+	req.Header.Set("User-Agent", agent)
 	req.Header.Set("Accept", "application/json")
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")

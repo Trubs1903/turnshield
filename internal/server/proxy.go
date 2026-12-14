@@ -37,6 +37,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}).Add(1)
 		s.log.Info("request",
 			"rid", r.Header.Get("X-Request-Id"),
+			"user_agent", r.Header.Get("User-Agent"),
 			"tenant", tenantName(tenant), "path", r.URL.Path, "protocol", proto.String(),
 			"status", status, "turns_before", before, "turns_after", after,
 			"folded_turns", folded, "retried", retried,
@@ -132,7 +133,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), payload, wantsStream(r))
+	resp, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), payload, wantsStream(r), r.Header.Get("User-Agent"))
 	if err != nil {
 		if r.Context().Err() != nil {
 			// The client hung up (timeouts, cancelled turn): not an upstream fault.
@@ -169,7 +170,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 					s.metrics.Counter("turnshield_retries_total", map[string]string{"tenant": tenant.Name}).Add(1)
 					tstats.Retries.Add(1)
 					retried = true
-					if retryResp, retryErr := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), retryPayload, wantsStream(r)); retryErr == nil {
+					if retryResp, retryErr := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), retryPayload, wantsStream(r), r.Header.Get("User-Agent")); retryErr == nil {
 						resp = retryResp
 					} else {
 						resp = &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"upstream unreachable on retry"}}`))}
@@ -253,7 +254,7 @@ func (c *captureBuffer) Bytes() []byte { return c.buf.Bytes() }
 
 // forwardRaw proxies a body the shield does not understand.
 func (s *Server) forwardRaw(w http.ResponseWriter, r *http.Request, tenant *config.Tenant, proto turns.Protocol, raw []byte, retried *bool) int {
-	resp, err := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, wantsStream(r))
+	resp, err := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, wantsStream(r), r.Header.Get("User-Agent"))
 	if err != nil {
 		if r.Context().Err() != nil {
 			return 499
@@ -318,8 +319,8 @@ var transientStatus = map[int]bool{
 
 // withTransientRetry retries a single time on network errors and on upstream
 // overload, which keeps long agent turns alive across short provider hiccups.
-func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool) (*http.Response, error) {
-	resp, err := s.do(ctx, tenant, method, path, payload, stream)
+func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool, clientUA string) (*http.Response, error) {
+	resp, err := s.do(ctx, tenant, method, path, payload, stream, clientUA)
 	if err != nil {
 		s.metrics.Counter("turnshield_transient_retries_total", map[string]string{"tenant": tenant.Name, "reason": "network"}).Add(1)
 		select {
@@ -327,7 +328,7 @@ func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, 
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		return s.do(ctx, tenant, method, path, payload, stream)
+		return s.do(ctx, tenant, method, path, payload, stream, clientUA)
 	}
 	if !transientStatus[resp.StatusCode] {
 		return resp, nil
@@ -340,7 +341,7 @@ func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	return s.do(ctx, tenant, method, path, payload, stream)
+	return s.do(ctx, tenant, method, path, payload, stream, clientUA)
 }
 
 func tenantName(t *config.Tenant) string {

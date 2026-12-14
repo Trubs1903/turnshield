@@ -27,12 +27,13 @@ It is a **standalone HTTP service** (single static binary, zero runtime dependen
 11. [Deployment](#11-deployment)
 12. [Operations runbook](#12-operations-runbook)
 13. [Performance](#13-performance)
-14. [Security model](#14-security-model)
-15. [Troubleshooting](#15-troubleshooting)
-16. [Limitations](#16-limitations)
-17. [Comparison with plugin-based guards](#17-comparison-with-plugin-based-guards)
-18. [Development](#18-development)
-19. [License](#19-license)
+14. [Provider identity and terms of service](#14-provider-identity-and-terms-of-service)
+15. [Security model](#15-security-model)
+16. [Troubleshooting](#16-troubleshooting)
+17. [Limitations](#17-limitations)
+18. [Comparison with plugin-based guards](#18-comparison-with-plugin-based-guards)
+19. [Development](#19-development)
+20. [License](#20-license)
 
 ---
 
@@ -301,7 +302,7 @@ Unknown keys are rejected at load time so typos fail fast instead of silently de
 | `name` | string | — (required) | label used in metrics, logs and admin |
 | `keys[]` | array | — (required) | client bearer tokens; supports `${ENV}` |
 | `upstream_key` | string | — (required) | real provider key; supports `${ENV}` |
-| `user_agent` | string | `opencode/2.4.4` | UA sent upstream (some relays whitelist it) |
+| `user_agent` | string | empty | empty = forward the client's own User-Agent; set it only to the identity of the client you actually run |
 | `rpm` | int | `0` | requests per minute, `0` = unlimited |
 | `max_in_flight` | int | `0` | concurrent requests per tenant, `0` = unlimited |
 | `extra_headers` | object | `{}` | extra upstream headers (e.g. `Originator`) |
@@ -326,10 +327,10 @@ Unknown keys are rejected at load time so typos fail fast instead of silently de
 |---|---|
 | `ANY /v1/*` | proxied upstream (responses, chat/completions, models, embeddings, …) |
 | `GET /healthz`, `/readyz` | liveness: status, uptime, tenant count, in-flight |
-| `GET /metrics` | Prometheus text exposition |
+| `GET /metrics` | Prometheus text; loopback callers only, or the admin token from a network address |
 | `GET /admin/stats` | per-tenant JSON counters (admin token) |
 | `GET /admin/tenants` | effective policy per tenant (admin token) |
-| `GET /admin/ui?token=…` | dependency-free dashboard, refreshes every 3 s |
+| `GET /admin/ui` | dependency-free dashboard; paste the admin token in the page (kept in the URL fragment, sent only as an `Authorization` header) |
 
 ### Response headers added by TurnShield
 
@@ -479,7 +480,35 @@ dependencies.
 
 ---
 
-## 14. Security model
+## 14. Provider identity and terms of service
+
+Many relays only accept traffic from the interactive clients they officially
+support, and some forbid clients that pretend to be something they are not. Two
+rules follow:
+
+1. **By default TurnShield forwards the client's real `User-Agent`** (`user_agent`
+   is empty). Nothing is invented.
+2. **If your provider publishes an allowlist, set `user_agent` to the identity of
+   the client you are actually running** — and nothing else. For example:
+
+| You run | `user_agent` |
+|---|---|
+| Codex CLI 0.170 | `codex_cli_rs/0.170.0` |
+| OpenCode 2.4.4 | `opencode/2.4.4` |
+| Hermes 0.19 | `hermes/0.19.0` |
+| pi/omp | `pi/<version>` |
+
+Do **not** set another vendor's client name, and do not add a matching
+`Originator` header for a client you are not running: that is impersonation, it can
+get your account banned, and it breaks the moment the provider tightens its
+checks. If your real client is not on the provider's list, ask the provider or use
+a client that is — do not disguise it.
+
+The `extra_headers` field exists for genuine protocol needs (a provider that wants
+`OpenAI-Beta: responses=experimental`), not for identity spoofing. TurnShield
+ships no impersonating default.
+
+## 15. Security model
 
 | Concern | Handling |
 |---|---|
@@ -490,12 +519,16 @@ dependencies.
 | Unknown payloads | proxied untouched, never parsed and re-encoded |
 | Crashes | panic recovery per request; a fold bug cannot take the process down |
 | Abuse | per-tenant `rpm` and `max_in_flight`; `429` with `Retry-After` |
-| Admin surface | disabled unless `admin_token` is set; token via header or dashboard query |
+| Admin surface | disabled unless `admin_token` is set; token compared in constant time; the dashboard keeps it in the URL fragment, never in a query string that would leak through history/proxy logs |
+| Metrics | loopback only; from any other address the admin token is required |
+| XSS | the dashboard renders tenant data with `textContent` (no HTML interpolation) and ships a strict CSP |
+| Log hygiene | config errors never print key material; request logs carry ids, tenant names and counters only |
+| Identity honesty | `user_agent` defaults to pass-through and TurnShield never impersonates another vendor's client |
 | Filesystem | systemd unit runs read-only with no home access |
 
 ---
 
-## 15. Troubleshooting
+## 16. Troubleshooting
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
@@ -509,7 +542,7 @@ dependencies.
 
 ---
 
-## 16. Limitations
+## 17. Limitations
 
 - Old turns arrive as transcript **text**, not typed tool blocks. Content is complete; call/result structure is preserved only inside `keep_turns`. Raise `keep_turns` if a workload depends on older structure.
 - Reasoning items are passed through as-is but not rendered into the transcript (their payload is provider-private).
@@ -520,7 +553,7 @@ dependencies.
 
 ---
 
-## 17. Comparison with plugin-based guards
+## 18. Comparison with plugin-based guards
 
 | | TurnShield | Plugin-style guards (Magpie ecosystem) |
 |---|---|---|
@@ -535,7 +568,7 @@ dependencies.
 
 ---
 
-## 18. Development
+## 19. Development
 
 ```bash
 make build      # static binary
@@ -565,7 +598,7 @@ streaming pass-through, retry-on-limit, and losslessness through the full proxy.
 
 ---
 
-## 19. License
+## 20. License
 
 MIT. See `LICENSE`.
 
@@ -608,10 +641,11 @@ providers:
     model: gpt-6.3-astra
     context_length: 1050000
     models: {gpt-6.3-astra: {}, gpt-6.1-sol: {}}
-    extra_headers:
-      User-Agent: opencode/2.4.4
-      Originator: codex_cli_rs
 ```
+
+Set the tenant's `user_agent` in TurnShield's own config to the client you really
+run (see §14). With the default empty value, Hermes' own User-Agent is forwarded
+unchanged.
 
 ```bash
 # ~/.hermes/.env

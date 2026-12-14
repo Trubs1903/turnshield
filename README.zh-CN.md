@@ -27,12 +27,13 @@ TurnShield 位于客户端与任意 OpenAI 兼容服务商之间（Responses API
 11. [部署](#11-部署)
 12. [运维手册](#12-运维手册)
 13. [性能](#13-性能)
-14. [安全模型](#14-安全模型)
-15. [故障排查](#15-故障排查)
-16. [限制](#16-限制)
-17. [与插件式方案的对比](#17-与插件式方案的对比)
-18. [开发](#18-开发)
-19. [许可证](#19-许可证)
+14. [服务商身份与使用条款](#14-服务商身份与使用条款)
+15. [安全模型](#15-安全模型)
+16. [故障排查](#16-故障排查)
+17. [限制](#17-限制)
+18. [与插件式方案的对比](#18-与插件式方案的对比)
+19. [开发](#19-开发)
+20. [许可证](#20-许可证)
 
 ---
 
@@ -301,7 +302,7 @@ curl -s localhost:8788/metrics | head
 | `name` | string | —（必填） | 指标、日志、管理界面中的标签 |
 | `keys[]` | array | —（必填） | 客户端 bearer token；支持 `${ENV}` |
 | `upstream_key` | string | —（必填） | 真实服务商 key；支持 `${ENV}` |
-| `user_agent` | string | `opencode/2.4.4` | 上游使用的 UA（部分中转有白名单） |
+| `user_agent` | string | 空 | 为空时转发客户端自己的 User-Agent；只有在需要匹配服务商白名单时，才填你**实际运行**的客户端身份 |
 | `rpm` | int | `0` | 每分钟请求数，`0` = 不限 |
 | `max_in_flight` | int | `0` | 每租户并发上限，`0` = 不限 |
 | `extra_headers` | object | `{}` | 额外上游请求头（例如 `Originator`） |
@@ -326,10 +327,10 @@ curl -s localhost:8788/metrics | head
 |---|---|
 | `ANY /v1/*` | 转发到上游（responses、chat/completions、models、embeddings 等） |
 | `GET /healthz`、`/readyz` | 存活检查：状态、运行时长、租户数、在飞请求 |
-| `GET /metrics` | Prometheus 文本格式 |
+| `GET /metrics` | Prometheus 文本；仅本机回环可访问，来自网络地址需携带管理 token |
 | `GET /admin/stats` | 每租户 JSON 计数（需管理 token） |
 | `GET /admin/tenants` | 每租户生效策略（需管理 token） |
-| `GET /admin/ui?token=…` | 零依赖仪表盘，每 3 秒刷新 |
+| `GET /admin/ui` | 零依赖仪表盘；在页面中粘贴管理 token（保存在 URL fragment，仅通过 `Authorization` 头发送） |
 
 ### TurnShield 添加的响应头
 
@@ -473,7 +474,29 @@ docker run -d --name turnshield -p 8788:8788 \
 
 ---
 
-## 14. 安全模型
+## 14. 服务商身份与使用条款
+
+许多中转站只接受其官方支持的交互式客户端，并且明文禁止冒充。由此得出两条规则：
+
+1. **默认情况下 TurnShield 转发客户端真实的 `User-Agent`**（`user_agent` 为空），不编造任何身份。
+2. **如果服务商公布了白名单，把 `user_agent` 设为你实际正在运行的客户端身份**，仅此而已。例如：
+
+| 你实际运行 | `user_agent` |
+|---|---|
+| Codex CLI 0.170 | `codex_cli_rs/0.170.0` |
+| OpenCode 2.4.4 | `opencode/2.4.4` |
+| Hermes 0.19 | `hermes/0.19.0` |
+| pi/omp | `pi/<版本>` |
+
+**不要**填写其他厂商的客户端名，也不要为你并未运行的客户端添加相应的 `Originator`
+头：那属于冒充，可能导致账号被封，而且服务商一旦收紧校验就会立刻失效。如果你的真实
+客户端不在白名单内，请联系服务商或改用受支持的客户端，而不是伪装。
+
+`extra_headers` 字段是为真实的协议需求准备的（例如需要
+`OpenAI-Beta: responses=experimental`），不是用来伪造身份的。TurnShield 不内置任何
+冒充性的默认值。
+
+## 15. 安全模型
 
 | 关注点 | 处理方式 |
 |---|---|
@@ -484,12 +507,16 @@ docker run -d --name turnshield -p 8788:8788 \
 | 未知负载 | 原样转发，绝不解析后再编码 |
 | 崩溃 | 每请求 panic 恢复；折叠的 bug 不会拖垮进程 |
 | 滥用 | 每租户 `rpm` 与 `max_in_flight`；超限 `429` 并带 `Retry-After` |
-| 管理面 | 未设置 `admin_token` 时关闭；token 通过请求头或仪表盘查询参数 |
+| 管理面 | 未设置 `admin_token` 时关闭；token 使用常数时间比较；仪表盘把 token 放在 URL fragment，绝不放会进入浏览器历史或代理日志的查询参数 |
+| 指标 | 仅回环可访问；来自其他地址必须携带管理 token |
+| XSS | 仪表盘用 `textContent` 渲染租户数据（不做 HTML 拼接），并下发严格的 CSP |
+| 日志卫生 | 配置错误绝不打印密钥内容；请求日志只含 id、租户名与计数 |
+| 身份诚实 | `user_agent` 默认为透传，TurnShield 绝不冒充其他厂商客户端 |
 | 文件系统 | systemd 单元只读运行，无 home 访问 |
 
 ---
 
-## 15. 故障排查
+## 16. 故障排查
 
 | 现象 | 可能原因 | 处理 |
 |---|---|---|
@@ -503,7 +530,7 @@ docker run -d --name turnshield -p 8788:8788 \
 
 ---
 
-## 16. 限制
+## 17. 限制
 
 - 旧轮次以转录**文本**到达，而非类型化工具块。内容完整；调用/结果结构只在 `keep_turns` 内保留。若工作负载依赖更早的结构，请提高 `keep_turns`。
 - reasoning 项原样透传，但不渲染进转录（其载荷属于服务商私有格式）。
@@ -514,7 +541,7 @@ docker run -d --name turnshield -p 8788:8788 \
 
 ---
 
-## 17. 与插件式方案的对比
+## 18. 与插件式方案的对比
 
 | | TurnShield | 插件式方案（Magpie 生态） |
 |---|---|---|
@@ -529,7 +556,7 @@ docker run -d --name turnshield -p 8788:8788 \
 
 ---
 
-## 18. 开发
+## 19. 开发
 
 ```bash
 make build      # 静态二进制
@@ -556,7 +583,7 @@ deploy/                加固的 systemd 单元
 
 ---
 
-## 19. 许可证
+## 20. 许可证
 
 MIT，见 `LICENSE`。
 
@@ -598,10 +625,10 @@ providers:
     model: gpt-6.3-astra
     context_length: 1050000
     models: {gpt-6.3-astra: {}, gpt-6.1-sol: {}}
-    extra_headers:
-      User-Agent: opencode/2.4.4
-      Originator: codex_cli_rs
 ```
+
+请在 TurnShield 自己的配置中把租户 `user_agent` 设为**你实际运行**的客户端（见 §14）。
+保持默认空值时，Hermes 自己的 User-Agent 会原样转发。
 
 ```bash
 # ~/.hermes/.env

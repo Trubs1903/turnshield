@@ -52,7 +52,6 @@ func newRigWith(t *testing.T, handler http.HandlerFunc, rpm int, mutate func(*co
 			Name:        "test",
 			Keys:        []string{"shk_test"},
 			UpstreamKey: "upstream-secret",
-			UserAgent:   "opencode/2.4.4",
 			RPM:         rpm,
 			Policy:      config.Policy{Cap: 100, Hard: 80, Target: 45, KeepTurns: 30, RetryOnLimit: &yes},
 		}},
@@ -310,5 +309,100 @@ func TestCacheUsageIsRecorded(t *testing.T) {
 	}
 	if !strings.Contains(string(body), `turnshield_prompt_tokens_total{tenant="test"} 1000`) {
 		t.Fatal("prompt token metric missing")
+	}
+}
+
+func TestMetricsRequiresAuthFromNetwork(t *testing.T) {
+	makeServer := func() http.Handler {
+		yes := true
+		cfg := &config.Config{
+			Upstream:   "http://example.test/v1",
+			AdminToken: "adm_test",
+			Defaults:   config.Policy{Cap: 100, Hard: 80, Target: 45, KeepTurns: 30, RetryOnLimit: &yes},
+			Tenants: []config.Tenant{{Name: "t", Keys: []string{"k"}, UpstreamKey: "x",
+				Policy: config.Policy{Cap: 100, Hard: 80, Target: 45, KeepTurns: 30, RetryOnLimit: &yes}}},
+		}
+		return New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil))).Handler()
+	}
+
+	remote := func(addr, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req.RemoteAddr = addr
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		makeServer().ServeHTTP(rec, req)
+		return rec
+	}
+
+	if code := remote("203.0.113.9:5555", "").Code; code != http.StatusForbidden {
+		t.Fatalf("network scrape without token = %d, want 403", code)
+	}
+	if code := remote("203.0.113.9:5555", "adm_test").Code; code != 200 {
+		t.Fatalf("network scrape with token = %d, want 200", code)
+	}
+	if code := remote("127.0.0.1:5555", "").Code; code != 200 {
+		t.Fatalf("loopback scrape = %d, want 200", code)
+	}
+}
+
+func TestAdminQueryTokenIsRejected(t *testing.T) {
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }, 0, func(c *config.Config) {
+		c.AdminToken = "adm_test"
+	})
+	resp, err := rig.shield.Client().Get(rig.shield.URL + "/admin/stats?token=adm_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, query tokens must not authenticate", resp.StatusCode)
+	}
+}
+
+func TestForwardedUserAgentFollowsClient(t *testing.T) {
+	var got atomic.Value
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) {
+		got.Store(r.Header.Get("User-Agent"))
+		w.WriteHeader(200)
+	}, 0, func(c *config.Config) {})
+
+	raw, _ := json.Marshal(responsesBody(1, 1))
+	req, _ := http.NewRequest(http.MethodPost, rig.shield.URL+"/v1/responses", strings.NewReader(string(raw)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer shk_test")
+	req.Header.Set("User-Agent", "hermes/0.19.0")
+	resp, err := rig.shield.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if ua, _ := got.Load().(string); ua != "hermes/0.19.0" {
+		t.Fatalf("upstream saw User-Agent %q, want the client's own", ua)
+	}
+}
+
+func TestDashboardServesNoSecrets(t *testing.T) {
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }, 0, func(c *config.Config) {
+		c.AdminToken = "adm_secret_value"
+	})
+	resp, err := rig.shield.Client().Get(rig.shield.URL + "/admin/ui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if strings.Contains(string(body), "adm_secret_value") {
+		t.Fatal("dashboard HTML must never contain the admin token")
+	}
+	if !strings.Contains(string(body), "Content-Security-Policy") && resp.Header.Get("Content-Security-Policy") == "" {
+		t.Fatal("dashboard must send a CSP header")
+	}
+	if resp.Header.Get("Referrer-Policy") != "no-referrer" {
+		t.Fatal("dashboard must not leak a referrer")
 	}
 }

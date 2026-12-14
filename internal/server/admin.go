@@ -2,20 +2,20 @@ package server
 
 import (
 	"net/http"
-	"strings"
 	"time"
+
+	"github.com/local/turnshield/internal/config"
 )
 
+// adminAuthorized accepts the admin token only from the Authorization header.
+// Query parameters are deliberately rejected: they end up in browser history,
+// proxy logs and Referer headers.
 func (s *Server) adminAuthorized(r *http.Request) bool {
 	cfg := s.cfg()
 	if cfg.AdminToken == "" {
 		return false
 	}
-	if bearer(r) == cfg.AdminToken {
-		return true
-	}
-	// The dashboard is opened in a browser, so it may pass the token in the query.
-	return r.URL.Query().Get("token") == cfg.AdminToken
+	return config.ConstantTimeEqual(bearer(r), cfg.AdminToken)
 }
 
 func ratio(part, total int64) float64 {
@@ -78,15 +78,19 @@ func (s *Server) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleAdminUI serves a dependency-free dashboard for operations.
+// handleAdminUI serves the dashboard shell. It carries no secret and no data:
+// the token is read from the URL fragment (never sent to a server) and every
+// fetch uses an Authorization header.
 func (s *Server) handleAdminUI(w http.ResponseWriter, r *http.Request) {
-	if !s.adminAuthorized(r) {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "admin token required (?token=...)")
-		return
-	}
-	token := r.URL.Query().Get("token")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(strings.ReplaceAll(dashboardHTML, "__TOKEN__", token)))
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Content-Security-Policy",
+		"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:")
+	_, _ = w.Write([]byte(dashboardHTML))
 }
 
 const dashboardHTML = `<!doctype html>
@@ -96,7 +100,7 @@ const dashboardHTML = `<!doctype html>
 <style>
  :root{color-scheme:dark}
  body{margin:0;font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#0b0e14;color:#e6e9ef}
- header{padding:20px 24px;border-bottom:1px solid #1d2330;display:flex;gap:16px;align-items:baseline}
+ header{padding:20px 24px;border-bottom:1px solid #1d2330;display:flex;gap:16px;align-items:baseline;flex-wrap:wrap}
  h1{font-size:16px;margin:0;letter-spacing:.2px}
  .muted{color:#8b95a7;font-size:12px}
  main{padding:20px 24px;display:grid;gap:18px}
@@ -110,10 +114,15 @@ const dashboardHTML = `<!doctype html>
  tr:last-child td{border-bottom:0}
  .pill{display:inline-block;padding:1px 8px;border-radius:999px;background:#16321f;color:#63d68a;font-size:11px}
  footer{padding:0 24px 24px;color:#5b6475;font-size:12px}
+ #ask{display:none;padding:24px}
+ #ask input{width:min(420px,70vw);padding:9px 11px;border-radius:8px;border:1px solid #243043;background:#0e1420;color:#e6e9ef}
+ button{padding:9px 14px;border-radius:8px;border:1px solid #243043;background:#16202e;color:#e6e9ef;cursor:pointer}
 </style></head>
 <body>
-<header><h1>TurnShield</h1><span class="pill">lossless</span><span class="muted" id="meta"></span></header>
-<main>
+<header><h1>TurnShield</h1><span class="pill">lossless</span><span class="muted" id="meta">waiting for data</span></header>
+<section id="ask"><p class="muted">Paste the admin token. It stays in this browser tab (URL fragment) and is sent only as an Authorization header.</p>
+<input id="tok" type="password" autocomplete="off" placeholder="admin token"><button id="go">open</button></section>
+<main id="main">
  <section class="cards" id="cards"></section>
  <section><table><thead><tr>
    <th>tenant</th><th>cap / hard / target</th><th>keep</th><th>requests</th><th>folds</th><th>folded turns</th><th>cache hit</th><th>cached tok</th><th>retries</th><th>errors</th>
@@ -121,23 +130,75 @@ const dashboardHTML = `<!doctype html>
 </main>
 <footer>Auto-refresh 3s · <span id="ts"></span></footer>
 <script>
-const token = new URLSearchParams(location.search).get("token") || "";
-async function tick(){
-  const r = await fetch("/admin/stats?token=" + encodeURIComponent(token));
-  if(!r.ok){ document.getElementById("meta").textContent = "unauthorized"; return; }
-  const d = await r.json();
-  const totals = d.tenants.reduce((a,t)=>({req:a.req+t.requests, folds:a.folds+t.folds, turns:a.turns+t.folded_turns, err:a.err+t.errors, prompt:a.prompt+t.prompt_tokens, cached:a.cached+t.cached_tokens}),{req:0,folds:0,turns:0,err:0,prompt:0,cached:0});
-  document.getElementById("meta").textContent = d.version + " · upstream " + d.upstream + " · up " + d.uptime_s + "s · inflight " + d.inflight;
-  document.getElementById("cards").innerHTML = [
+"use strict";
+var token = "";
+function readToken(){
+  var h = location.hash || "";
+  var m = h.match(/token=([^&]+)/);
+  if (m) { token = decodeURIComponent(m[1]); }
+  if (!token) { document.getElementById("ask").style.display = "block"; document.getElementById("main").style.display = "none"; }
+}
+function setMeta(text){ document.getElementById("meta").textContent = text; }
+function cell(text){ var td = document.createElement("td"); td.textContent = String(text); return td; }
+function render(d){
+  var totals = d.tenants.reduce(function(a,t){
+    a.req += t.requests; a.folds += t.folds; a.turns += t.folded_turns; a.err += t.errors;
+    a.prompt += t.prompt_tokens; a.cached += t.cached_tokens; return a;
+  }, {req:0,folds:0,turns:0,err:0,prompt:0,cached:0});
+
+  setMeta(d.version + " · upstream " + d.upstream + " · up " + d.uptime_s + "s · inflight " + d.inflight);
+
+  var cards = [
     ["requests", totals.req], ["folds", totals.folds], ["turns re-encoded", totals.turns],
-    ["cache hit", totals.prompt ? (totals.cached/totals.prompt*100).toFixed(1)+"%" : "-"],
+    ["cache hit", totals.prompt ? (totals.cached / totals.prompt * 100).toFixed(1) + "%" : "-"],
     ["cached tokens", totals.cached], ["errors", totals.err]
-  ].map(([k,v])=>'<div class="card"><div class="k">'+k+'</div><div class="v">'+v+'</div></div>').join("");
-  document.getElementById("rows").innerHTML = d.tenants.map(t=>
-    '<tr><td>'+t.name+'</td><td>'+t.cap+' / '+t.hard+' / '+t.target+'</td><td>'+t.keep_turns+'</td><td>'+t.requests+'</td><td>'+t.folds+'</td><td>'+t.folded_turns+'</td><td>'+(t.cache_hit_ratio*100).toFixed(1)+'%</td><td>'+t.cached_tokens+'</td><td>'+t.retries+'</td><td>'+t.errors+'</td></tr>'
-  ).join("");
+  ];
+  var cardBox = document.getElementById("cards");
+  cardBox.replaceChildren();
+  cards.forEach(function(pair){
+    var div = document.createElement("div"); div.className = "card";
+    var k = document.createElement("div"); k.className = "k"; k.textContent = pair[0];
+    var v = document.createElement("div"); v.className = "v"; v.textContent = String(pair[1]);
+    div.appendChild(k); div.appendChild(v); cardBox.appendChild(div);
+  });
+
+  var body = document.getElementById("rows");
+  body.replaceChildren();
+  d.tenants.forEach(function(t){
+    var tr = document.createElement("tr");
+    tr.appendChild(cell(t.name));
+    tr.appendChild(cell(t.cap + " / " + t.hard + " / " + t.target));
+    tr.appendChild(cell(t.keep_turns));
+    tr.appendChild(cell(t.requests));
+    tr.appendChild(cell(t.folds));
+    tr.appendChild(cell(t.folded_turns));
+    tr.appendChild(cell((t.cache_hit_ratio * 100).toFixed(1) + "%"));
+    tr.appendChild(cell(t.cached_tokens));
+    tr.appendChild(cell(t.retries));
+    tr.appendChild(cell(t.errors));
+    body.appendChild(tr);
+  });
   document.getElementById("ts").textContent = new Date().toLocaleTimeString();
 }
-tick(); setInterval(tick, 3000);
+function tick(){
+  if (!token) { return; }
+  fetch("/admin/stats", { headers: { "Authorization": "Bearer " + token }, cache: "no-store" })
+    .then(function(r){ if (!r.ok) { throw new Error("HTTP " + r.status); } return r.json(); })
+    .then(function(d){ document.getElementById("ask").style.display = "none"; document.getElementById("main").style.display = "grid"; render(d); })
+    .catch(function(e){ setMeta("cannot load stats (" + e.message + ") — check the token"); });
+}
+readToken();
+document.getElementById("go").addEventListener("click", function(){
+  var value = document.getElementById("tok").value.trim();
+  if (!value) { return; }
+  token = value;
+  history.replaceState(null, "", "#token=" + encodeURIComponent(value));
+  document.getElementById("ask").style.display = "none";
+  document.getElementById("main").style.display = "grid";
+  tick();
+});
+document.getElementById("tok").addEventListener("keydown", function(ev){ if (ev.key === "Enter") { document.getElementById("go").click(); } });
+tick();
+setInterval(tick, 3000);
 </script>
 </body></html>`

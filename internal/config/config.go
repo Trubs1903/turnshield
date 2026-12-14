@@ -5,6 +5,7 @@
 package config
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -134,7 +135,9 @@ func Load(path string) (*Config, error) {
 		Defaults:   file.Defaults,
 	}
 	if cfg.Listen == "" {
-		cfg.Listen = ":8788"
+		// Loopback by default: /metrics and the dashboard must never be exposed
+		// to the network by accident. Bind to 0.0.0.0 only behind a proxy.
+		cfg.Listen = "127.0.0.1:8788"
 	}
 	if cfg.Upstream == "" {
 		return nil, fmt.Errorf("upstream is required")
@@ -162,14 +165,15 @@ func Load(path string) (*Config, error) {
 		if tenant.UpstreamKey == "" {
 			return nil, fmt.Errorf("tenant %q: upstream_key is empty (env var missing?)", tenant.Name)
 		}
-		if tenant.UserAgent == "" {
-			tenant.UserAgent = "opencode/2.4.4"
-		}
+		// Empty user_agent means: forward the client's own User-Agent unchanged.
+		// TurnShield never invents a third-party client identity by default.
 		tenant.Policy.applyDefaults(cfg.Defaults)
-		for _, key := range tenant.Keys {
+		for index, key := range tenant.Keys {
 			key = expand(key)
 			if other, exists := seen[key]; exists {
-				return nil, fmt.Errorf("key %q used by tenants %q and %q", key, other, tenant.Name)
+				// Never print the key: config errors end up in logs.
+				return nil, fmt.Errorf("tenant %q key #%d duplicates a key already used by tenant %q",
+					tenant.Name, index+1, other)
 			}
 			seen[key] = tenant.Name
 		}
@@ -181,14 +185,27 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-// Lookup resolves a client bearer token to a tenant.
+// ConstantTimeEqual compares two secrets without leaking their contents through
+// timing. Length differences are folded into the result instead of returning early.
+func ConstantTimeEqual(a, b string) bool {
+	if len(a) != len(b) {
+		// Still burn a comparison so the timing does not reveal the length check.
+		subtle.ConstantTimeCompare([]byte(a), []byte(a))
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// Lookup resolves a client bearer token to a tenant in constant time.
 func (c *Config) Lookup(token string) (*Tenant, bool) {
+	var found *Tenant
 	for i := range c.Tenants {
 		for _, key := range c.Tenants[i].Keys {
-			if expand(key) == token {
-				return &c.Tenants[i], true
+			// Compare every candidate so the work does not depend on which key hit.
+			if ConstantTimeEqual(expand(key), token) {
+				found = &c.Tenants[i]
 			}
 		}
 	}
-	return nil, false
+	return found, found != nil
 }
