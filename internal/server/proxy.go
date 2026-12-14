@@ -22,6 +22,10 @@ const Version = "1.0.0"
 func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	var prepMs, upstreamMs, ttfbMs int64
+	reqID := r.Header.Get("X-Request-Id")
+	s.trackStart(reqID, "anonymous", r.URL.Path)
+	s.inflight.Add(1)
+	defer func() { s.inflight.Add(-1); s.trackEnd(reqID) }()
 	proto := turns.DetectProtocol(r.URL.Path)
 	status := http.StatusBadGateway
 	var tenant *config.Tenant
@@ -73,6 +77,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.trackTenant(reqID, tenant.Name)
 	tstats := s.tenantStatsFor(tenant.Name)
 	tstats.Requests.Add(1)
 	release, ok := s.limiterFor(tenant.Name).acquire()

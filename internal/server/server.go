@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,6 +53,8 @@ type Server struct {
 	started  time.Time
 	probeMu  sync.Mutex
 	probes   map[string]probeEntry
+	activeMu sync.Mutex
+	active   map[string]activeRequest
 }
 
 // tenantStats are per-tenant counters shown by /admin/stats.
@@ -82,6 +85,54 @@ func newTenantStats() *tenantStats {
 }
 
 func (s *Server) cfg() *config.Config { return s.cfgPtr.Load() }
+
+// activeRequest is a request still in flight, so the admin surface can show what
+// the shield is waiting for instead of looking hung.
+type activeRequest struct {
+	Tenant string `json:"tenant"`
+	Path   string `json:"path"`
+	AgeMs  int64  `json:"age_ms"`
+}
+
+func (s *Server) trackStart(id, tenant, path string) {
+	s.activeMu.Lock()
+	if s.active == nil {
+		s.active = map[string]activeRequest{}
+	}
+	if len(s.active) < 256 {
+		s.active[id] = activeRequest{Tenant: tenant, Path: path, AgeMs: time.Now().UnixNano()}
+	}
+	s.activeMu.Unlock()
+}
+
+// trackTenant fills in the tenant once the key has been resolved.
+func (s *Server) trackTenant(id, tenant string) {
+	s.activeMu.Lock()
+	if a, ok := s.active[id]; ok {
+		a.Tenant = tenant
+		s.active[id] = a
+	}
+	s.activeMu.Unlock()
+}
+
+func (s *Server) trackEnd(id string) {
+	s.activeMu.Lock()
+	delete(s.active, id)
+	s.activeMu.Unlock()
+}
+
+// activeSnapshot lists in-flight requests with their age, oldest first.
+func (s *Server) activeSnapshot() []activeRequest {
+	s.activeMu.Lock()
+	out := make([]activeRequest, 0, len(s.active))
+	for _, a := range s.active {
+		a.AgeMs = (time.Now().UnixNano() - a.AgeMs) / int64(time.Millisecond)
+		out = append(out, a)
+	}
+	s.activeMu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].AgeMs > out[j].AgeMs })
+	return out
+}
 
 // probeEntry caches an idempotent GET response (model list, props) for a short TTL.
 type probeEntry struct {

@@ -91,6 +91,7 @@ func (s *Server) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 		"uptime_s": int64(time.Since(s.started).Seconds()),
 		"upstream": cfg.Upstream,
 		"inflight": s.inflight.Load(),
+		"active":   s.activeSnapshot(),
 		"lossless": true,
 		"tenants":  out,
 	})
@@ -148,6 +149,7 @@ const dashboardHTML = `<!doctype html>
  </tr></thead><tbody id="rows"></tbody></table></section>
  <section><h2>Latency (last 200 requests)</h2>
   <table><thead><tr><th>tenant</th><th>phase</th><th>p50</th><th>p95</th><th>max</th><th>samples</th></tr></thead><tbody id="lat"></tbody></table>
+  <p class="muted" id="active"></p>
   <p class="muted">prep = shield work, upstream = provider time to headers, ttfb = first streamed byte, total = whole request.</p>
  </section>
 </main>
@@ -217,6 +219,11 @@ function render(d){
       lat.appendChild(tr);
     });
   });
+  var act = document.getElementById("active");
+  var list = d.active || [];
+  act.textContent = list.length
+    ? "in flight: " + list.map(function(a){ return a.tenant + " " + a.path + " " + Math.round(a.age_ms/1000) + "s"; }).join(" · ")
+    : "in flight: none";
   document.getElementById("ts").textContent = new Date().toLocaleTimeString();
 }
 function tick(){
