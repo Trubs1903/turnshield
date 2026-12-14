@@ -576,6 +576,61 @@ MIT，见 `LICENSE`。
 副标题 `#7c8aa3`。图形含义：盾=守护，环形箭头=轮次预算，箭头方向=「继续工作，
 不丢内容」。
 
+## 与 Hermes 集成
+
+Hermes 使用 Responses API，只需配置一个 provider 条目。把 provider 指向保护层，
+并让真实服务商密钥只保存在 TurnShield 里：
+
+```yaml
+# ~/.hermes/config.yaml
+provider: shield
+model:
+  default: gpt-6.3-astra
+  provider: shield
+  context_length: 1050000
+  max_tokens: 128000
+providers:
+  shield:
+    name: shield
+    base_url: http://127.0.0.1:8788/v1
+    key_env: TURNSHIELD_KEY          # shk_... 租户 key，不是服务商 key
+    api_mode: codex_responses
+    model: gpt-6.3-astra
+    context_length: 1050000
+    models: {gpt-6.3-astra: {}, gpt-6.1-sol: {}}
+    extra_headers:
+      User-Agent: opencode/2.4.4
+      Originator: codex_cli_rs
+```
+
+```bash
+# ~/.hermes/.env
+TURNSHIELD_KEY=shk_hermes_...
+# XINGCHI_API_KEY 已从 Hermes 移除：现在只存在于
+# ~/.config/turnshield/env，由 turnshield 的 systemd 单元读取。
+```
+
+来自真实安装的两点提醒：
+
+- 如果宿主端还有上下文引擎（例如 agent 内部的摘要式轮次守卫），请关闭它，让
+  TurnShield 成为唯一的守卫——否则宿主可能在请求到达保护层之前就做了**有损**折叠。
+  在 Hermes 中设置 `context.engine: compressor`。
+- 启动顺序：给网关加一个 systemd drop-in，确保它在保护层之后启动。
+  ```ini
+  # ~/.config/systemd/user/hermes-gateway.service.d/after-turnshield.conf
+  [Unit]
+  After=turnshield.service
+  Wants=turnshield.service
+  ```
+
+把线上 Hermes 网关切换到 TurnShield 后的实测：
+
+| 指标 | 数值 |
+|---|---|
+| 到达保护层的请求 | 租户 `hermes`，`/v1/responses` 200 |
+| 提示缓存 | `prompt=11698 cached=11517` -> **98.5% 命中** |
+| Hermes 配置/.env 中的服务商密钥 | 无 |
+
 ## 请我喝一杯咖啡
 
 TurnShield 完全免费，MIT 许可，不绑授权码、也没有付费版本。如果它帮你在凌晨救回了

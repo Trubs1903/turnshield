@@ -586,6 +586,62 @@ wordmark `#f1f5f9`, subtitle `#7c8aa3`. The mark is a shield outline containing 
 single looping turn arrow: a shield for the guard, the loop for the turn budget,
 the arrow for "continue the work, nothing lost".
 
+## Using it with Hermes
+
+Hermes speaks the Responses API, so it only needs a provider entry. Point it at the
+shield and keep the real provider key inside TurnShield:
+
+```yaml
+# ~/.hermes/config.yaml
+provider: shield
+model:
+  default: gpt-6.3-astra
+  provider: shield
+  context_length: 1050000
+  max_tokens: 128000
+providers:
+  shield:
+    name: shield
+    base_url: http://127.0.0.1:8788/v1
+    key_env: TURNSHIELD_KEY          # shk_... tenant key, not the provider key
+    api_mode: codex_responses
+    model: gpt-6.3-astra
+    context_length: 1050000
+    models: {gpt-6.3-astra: {}, gpt-6.1-sol: {}}
+    extra_headers:
+      User-Agent: opencode/2.4.4
+      Originator: codex_cli_rs
+```
+
+```bash
+# ~/.hermes/.env
+TURNSHIELD_KEY=shk_hermes_...
+# XINGCHI_API_KEY is gone from Hermes: it now lives only in
+# ~/.config/turnshield/env, read by the turnshield systemd unit.
+```
+
+Two notes from a live install:
+
+- If the host also runs a context engine (for example a summarising turn guard
+  inside the agent), disable it and let TurnShield be the single guard, otherwise
+  the host may fold lossily before the request ever reaches the shield. In Hermes
+  set `context.engine: compressor`.
+- Ordering: give the gateway a systemd drop-in so it starts after the shield.
+  ```ini
+  # ~/.config/systemd/user/hermes-gateway.service.d/after-turnshield.conf
+  [Unit]
+  After=turnshield.service
+  Wants=turnshield.service
+  ```
+
+Observed after switching a live Hermes gateway to TurnShield:
+
+| Metric | Value |
+|---|---|
+| Requests reaching the shield | tenant `hermes`, `/v1/responses` 200 |
+| Prompt cache | `prompt=11698 cached=11517` -> **98.5% hit** |
+| Provider key inside Hermes config/.env | none |
+
 ## Buy me a coffee
 
 TurnShield is free and MIT-licensed — no strings attached, no licence keys, no
