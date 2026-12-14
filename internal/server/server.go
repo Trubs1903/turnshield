@@ -370,8 +370,35 @@ func encode(obj map[string]any) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
+// hopHeaders belong to one TCP connection and must never be forwarded, and
+// Authorization is replaced by the tenant's upstream key.
+var requestSkipHeaders = map[string]bool{
+	"connection": true, "keep-alive": true, "proxy-authenticate": true,
+	"proxy-authorization": true, "te": true, "trailer": true,
+	"transfer-encoding": true, "upgrade": true, "host": true,
+	"content-length": true, "authorization": true,
+	// The Go transport negotiates compression itself so it can decode the
+	// reply; forwarding the client's value would hand us gzipped bytes to relay.
+	"accept-encoding": true,
+}
+
+// forwardableHeaders copies the client's headers minus hop-by-hop and auth.
+// Dropping them was a real defect for coding agents: pi sends session_id (cache
+// affinity and provider-side routing), originator and openai-beta: responses=
+// experimental, and the provider answers slower and caches worse without them.
+func forwardableHeaders(in, out http.Header) {
+	for k, vs := range in {
+		if requestSkipHeaders[strings.ToLower(k)] {
+			continue
+		}
+		for _, v := range vs {
+			out.Set(k, v)
+		}
+	}
+}
+
 // do performs one upstream exchange. The caller owns the response body.
-func (s *Server) do(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool, clientUA string) (*http.Response, error) {
+func (s *Server) do(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool, clientHeaders http.Header) (*http.Response, error) {
 	target := s.cfg().Upstream + strings.TrimPrefix(path, "/v1")
 	var body io.Reader
 	if len(payload) > 0 {
@@ -381,13 +408,16 @@ func (s *Server) do(ctx context.Context, tenant *config.Tenant, method, path str
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	forwardableHeaders(clientHeaders, req.Header)
+	if req.Header.Get("Content-Type") == "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	req.Header.Set("Authorization", "Bearer "+tenant.UpstreamKey)
 	// Identity honesty: by default the client's own User-Agent is forwarded
 	// unchanged. TurnShield never impersonates another vendor's client.
 	agent := tenant.UserAgent
 	if agent == "" {
-		agent = clientUA
+		agent = clientHeaders.Get("User-Agent")
 	}
 	if agent == "" {
 		agent = "turnshield/" + Version

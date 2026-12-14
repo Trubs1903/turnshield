@@ -174,7 +174,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	prepMs = time.Since(started).Milliseconds()
 	upstreamStart := time.Now()
-	resp, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), payload, wantsStream(r), r.Header.Get("User-Agent"))
+	resp, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), payload, wantsStream(r, body), r.Header)
 	upstreamMs = time.Since(upstreamStart).Milliseconds()
 	if err != nil {
 		if r.Context().Err() != nil {
@@ -212,7 +212,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 					s.metrics.Counter("turnshield_retries_total", map[string]string{"tenant": tenant.Name}).Add(1)
 					tstats.Retries.Add(1)
 					retried = true
-					if retryResp, retryErr := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), retryPayload, wantsStream(r), r.Header.Get("User-Agent")); retryErr == nil {
+					if retryResp, retryErr := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), retryPayload, wantsStream(r, body), r.Header); retryErr == nil {
 						resp = retryResp
 					} else {
 						resp = &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"upstream unreachable on retry"}}`))}
@@ -333,7 +333,7 @@ func (s *Server) serveProbe(w http.ResponseWriter, r *http.Request, tenant *conf
 		}
 	}
 
-	resp, err := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, false, r.Header.Get("User-Agent"))
+	resp, err := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, false, r.Header)
 	if err != nil {
 		if r.Context().Err() != nil {
 			return 499
@@ -401,7 +401,7 @@ func advertiseContextLength(body []byte, ctx int) []byte {
 
 // forwardRaw proxies a body the shield does not understand.
 func (s *Server) forwardRaw(w http.ResponseWriter, r *http.Request, tenant *config.Tenant, proto turns.Protocol, raw []byte, retried *bool) int {
-	resp, err := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, wantsStream(r), r.Header.Get("User-Agent"))
+	resp, err := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, wantsStream(r, nil), r.Header)
 	if err != nil {
 		if r.Context().Err() != nil {
 			return 499
@@ -441,8 +441,17 @@ func overBudget(stats turns.Stats, policy config.Policy) bool {
 	return policy.MaxInputTokens > 0 && stats.EstimateTokens() > policy.MaxInputTokens
 }
 
-func wantsStream(r *http.Request) bool {
+// wantsStream reports whether the client expects an SSE reply. Clients differ:
+// Hermes/codex send "Accept: text/event-stream", pi and other OpenAI SDK builds
+// send "Accept: application/json" with "stream": true in the body. Believing
+// only the header made the shield answer a body-streaming client with a JSON
+// reply path, and the client then reported "stream ended before a terminal
+// response event".
+func wantsStream(r *http.Request, body map[string]any) bool {
 	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+		return true
+	}
+	if v, ok := body["stream"].(bool); ok && v {
 		return true
 	}
 	return false
@@ -484,8 +493,8 @@ var transientStatus = map[int]bool{
 
 // withTransientRetry retries a single time on network errors and on upstream
 // overload, which keeps long agent turns alive across short provider hiccups.
-func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool, clientUA string) (*http.Response, error) {
-	resp, err := s.do(ctx, tenant, method, path, payload, stream, clientUA)
+func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool, clientHeaders http.Header) (*http.Response, error) {
+	resp, err := s.do(ctx, tenant, method, path, payload, stream, clientHeaders)
 	if err != nil {
 		s.metrics.Counter("turnshield_transient_retries_total", map[string]string{"tenant": tenant.Name, "reason": "network"}).Add(1)
 		select {
@@ -493,7 +502,7 @@ func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, 
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		return s.do(ctx, tenant, method, path, payload, stream, clientUA)
+		return s.do(ctx, tenant, method, path, payload, stream, clientHeaders)
 	}
 	if !transientStatus[resp.StatusCode] {
 		return resp, nil
@@ -506,7 +515,7 @@ func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	return s.do(ctx, tenant, method, path, payload, stream, clientUA)
+	return s.do(ctx, tenant, method, path, payload, stream, clientHeaders)
 }
 
 func tenantName(t *config.Tenant) string {
