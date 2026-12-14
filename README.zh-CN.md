@@ -566,7 +566,59 @@ docker run -d --name turnshield -p 8788:8788 \
 
 ---
 
-## 19. 开发
+## 19. 两道上限，一个盾牌
+
+中转站同时限制**两个互相独立的计数器**，任一超限即拒绝：模型轮次（100）与用户消息数（20）。
+只统计轮次的盾牌仍会死在由大量短用户消息组成的长对话上——而这正是编程 Agent 的典型形态。
+
+| 配置 | 含义 | 默认 |
+|---|---|---|
+| `cap` / `hard` / `target` | 模型轮次上限、折叠触发点、保留窗口 | 100 / 80 / 45 |
+| `user_cap` / `user_hard` / `user_target` | 用户消息上限、触发点、保留窗口 | 20 / 18 / 10 |
+
+保留窗口同时受用户消息目标约束：若仍保留 45 轮，等于发送约 45 条用户消息，照样被拒。
+
+## 20. 凭证池与故障转移
+
+`upstream_keys` 是单一租户的凭证池，第一把为主键，其余在主键失败时按顺序尝试。
+触发**停车（park）**的情形：
+
+| 故障 | 停车时长 |
+|---|---|
+| 网络错误、`status_5xx` | `key_cooldown_seconds`（60 秒） |
+| `status_429` | 2 分钟 |
+| HTTP 400 携带 `billing_service_error`、`upstream_error`、`temporarily unavailable`、`overloaded` | `key_cooldown_seconds` |
+| `openai_low_cache_paused`（缓存质量暂停） | 15 分钟 |
+
+被停车的键只是被跳过，不会被删除，窗口结束后自动回到轮换。重试采用指数退避加抖动，
+次数由 `transient_retry_max` 限制。所有决策都有指标：
+
+```text
+turnshield_key_failover_total{tenant,reason}
+turnshield_cache_hit_ratio_bp{tenant}      # 万分比，中转站暂停阈值为 5500
+turnshield_cache_low_total{tenant}
+```
+
+`GET /admin/stats` 会返回每个租户的凭证池状态，且**只暴露指纹，绝不暴露密钥**：
+
+```json
+"keys": [{"fingerprint":"39a00d29","healthy":false,"reason":"status_503","parked_for_ms":53966,"fails":1,"ok":0}]
+```
+
+## 21. 缓存质量，而不是缓存运气
+
+该中转站会在提示缓存命中率低于 **55%** 时暂停账号调度（`429 openai_low_cache_paused`），
+因此缓存行为属于生产问题，不是优化项。为此本盾牌：
+
+- 转发客户端的 `session_id`、`x-client-request-id`、`originator`、`openai-beta` 请求头
+  （它们决定中转站侧的缓存亲和性）；
+- 无需折叠时完全不改动请求体；
+- 当滚动命中率跌破中转站阈值时，每租户最多每 5 分钟告警一次。
+
+---
+
+## 22. 开发
+
 
 ```bash
 make build      # 静态二进制
@@ -629,7 +681,7 @@ Prometheus，带 `tenant` 与 `phase` 标签，便于对上游变慢直接告警
 
 如果客户端仍然觉得慢，原因在上游：首字节时间加上流式回答的时长。调参前先看请求日志里的 `prep_ms` / `upstream_ms` / `ttfb_ms`。
 
-## 20. 客户端兼容性
+## 23. 客户端兼容性
 
 TurnShield 依据路径判断协议，而不是依据客户端名称，因此任何使用受支持协议的客户端都能接入。
 
@@ -660,7 +712,7 @@ TurnShield 依据路径判断协议，而不是依据客户端名称，因此任
 ]
 ```
 
-## 21. 许可证
+## 24. 许可证
 
 MIT，见 `LICENSE`。
 

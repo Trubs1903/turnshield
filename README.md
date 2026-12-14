@@ -575,13 +575,87 @@ ships no impersonating default.
 | Cost of making room | **0 model calls** | extra summarisation call (tokens + latency) |
 | Multi-user | tenants, quotas, per-tenant metrics | per installation |
 | Cache | prefix preserved **and measured** | anchors/rotation, not measured per tenant |
-| Recovery | automatic retry on turn-cap and transient errors | varies by plugin |
+| Recovery | automatic retry on turn-cap **and** transient faults | varies by plugin |
+| Credentials | pool per tenant, failed key parked, failover inside one request | pools whole plans per installation |
+| Caps | model turns **and** user messages | model turns (plugin default) |
+| Cache | hit rate measured per tenant, warning before the provider pauses | not measured |
 | Operations | metrics, dashboard, hot reload, systemd, Docker | host-specific |
 | Best fit | teams, shared gateways, production | single desktop install |
 
 ---
 
-## 19. Development
+## 19. Two caps, one shield
+
+The relay caps **two independent counters**, and a request is refused when either
+is exceeded: model turns (100) and user messages (20). A shield that counts only
+turns still dies on a long conversation made of short user messages, which is
+exactly what a coding agent produces.
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `cap` / `hard` / `target` | model-turn ceiling, fold trigger, kept window | 100 / 80 / 45 |
+| `user_cap` / `user_hard` / `user_target` | user-message ceiling, trigger, kept window | 20 / 18 / 10 |
+
+```json
+"tenants": [{
+  "name": "pi",
+  "keys": ["shk_pi"],
+  "upstream_keys": ["${XINGCHI_KEY_A}", "${XINGCHI_KEY_B}"],
+  "key_cooldown_seconds": 60,
+  "transient_retry_max": 2,
+  "user_cap": 20, "user_hard": 18, "user_target": 10
+}]
+```
+
+The kept window is bounded by the user-message target as well, because folding to
+45 turns would still send about 45 user messages and be refused.
+
+## 20. Credential pools and failover
+
+`upstream_keys` is a credential pool for one tenant. The first key is primary,
+the rest are tried in order when one fails. A key is **parked** for a cooldown
+window on:
+
+| Fault | Parked for |
+|---|---|
+| network error, `status_5xx` | `key_cooldown_seconds` (60 s) |
+| `status_429` | 2 minutes |
+| HTTP 400 carrying `billing_service_error`, `upstream_error`, `temporarily unavailable`, `overloaded` | `key_cooldown_seconds` |
+| `openai_low_cache_paused` (cache-quality pause) | 15 minutes |
+
+A parked key is skipped, not deleted: it returns to the rotation when the window
+ends. Requests are retried with exponential backoff and jitter, bounded by
+`transient_retry_max`. Every decision is exported:
+
+```text
+turnshield_key_failover_total{tenant,reason}
+turnshield_cache_hit_ratio_bp{tenant}      # basis points, provider pause is 5500
+turnshield_cache_low_total{tenant}
+```
+
+`GET /admin/stats` reports the pool per tenant. Only a short fingerprint of each
+credential is ever exposed, never the key:
+
+```json
+"keys": [{"fingerprint":"39a00d29","healthy":false,"reason":"status_503","parked_for_ms":53966,"fails":1,"ok":0}]
+```
+
+## 21. Cache quality, not cache luck
+
+This relay pauses an account whose prompt-cache hit rate falls under **55%**
+(`429 openai_low_cache_paused`), so cache behaviour is a production concern, not
+an optimisation. The shield therefore:
+
+- forwards the client's `session_id`, `x-client-request-id`, `originator` and
+  `openai-beta` headers (they drive provider-side cache affinity);
+- keeps the request body untouched when no fold is needed;
+- warns, at most every five minutes per tenant, when the running hit rate drops
+  under the provider's own threshold.
+
+---
+
+## 22. Development
+
 
 ```bash
 make build      # static binary
@@ -655,7 +729,7 @@ If a client still feels slow, the cause is upstream: time to first byte plus the
 length of the streamed answer. Check `prep_ms`/`upstream_ms`/`ttfb_ms` in the
 request log before tuning anything else.
 
-## 20. Client compatibility
+## 23. Client compatibility
 
 TurnShield reads the wire shape from the path, not from the client name, so any
 client that speaks one of the supported protocols can use it.
@@ -690,7 +764,7 @@ Example: one TurnShield serving three clients.
 ]
 ```
 
-## 21. License
+## 24. License
 
 MIT. See `LICENSE`.
 

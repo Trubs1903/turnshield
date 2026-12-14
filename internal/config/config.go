@@ -30,6 +30,12 @@ type Policy struct {
 	// CacheKey selects prompt_cache_key handling: "preserve" (default) keeps what
 	// the client sent; "derive" adds a stable key when the client sends none.
 	CacheKey string `json:"cache_key"`
+	// UserCap, UserHard and UserTarget mirror the turn caps for the relay's
+	// separate user-message limit (XingChi refuses more than 20 user messages).
+	// Zero disables the user-message rule and leaves only the turn cap.
+	UserCap    int `json:"user_cap"`
+	UserHard   int `json:"user_hard"`
+	UserTarget int `json:"user_target"`
 }
 
 // Tenant is one API consumer of the shield.
@@ -41,6 +47,17 @@ type Tenant struct {
 	ExtraHeaders map[string]string `json:"extra_headers"` // optional extra upstream headers
 	RPM          int               `json:"rpm"`           // requests per minute, 0 = unlimited
 	MaxInFlight  int               `json:"max_in_flight"`
+	// UpstreamKeys is a credential pool: the first key is the primary and the
+	// rest are tried in order when one is dead, rate limited or billing-broken.
+	// UpstreamKey stays supported as the single-key form.
+	UpstreamKeys []string `json:"upstream_keys"`
+	// KeyCooldownSeconds parks a failing key for this long before it is retried.
+	KeyCooldownSeconds int `json:"key_cooldown_seconds"`
+	// TransientRetryMax is how many extra attempts one request may make across
+	// the pool before the error is returned to the client (default 2).
+	TransientRetryMax int `json:"transient_retry_max"`
+	// TransientBackoffMillis is the first retry delay; it doubles per attempt.
+	TransientBackoffMillis int `json:"transient_backoff_ms"`
 	Policy
 }
 
@@ -129,6 +146,38 @@ func (p *Policy) applyDefaults(d Policy) {
 	if p.MaxInputTokens == 0 {
 		p.MaxInputTokens = d.MaxInputTokens
 	}
+	// User-message cap: default on, because the relay this shield targets rejects
+	// more than 20 user messages. A policy that sets UserCap to -1 disables it.
+	if p.UserCap == 0 {
+		p.UserCap = d.UserCap
+	}
+	if p.UserCap == 0 {
+		p.UserCap = 20
+	}
+	if p.UserHard <= 0 {
+		p.UserHard = d.UserHard
+	}
+	if p.UserHard <= 0 && p.UserCap > 0 {
+		p.UserHard = p.UserCap - 2
+	}
+	if p.UserCap > 0 && p.UserHard > p.UserCap {
+		p.UserHard = p.UserCap
+	}
+	if p.UserTarget <= 0 {
+		p.UserTarget = d.UserTarget
+	}
+	if p.UserTarget <= 0 && p.UserCap > 0 {
+		p.UserTarget = p.UserCap / 2
+	}
+	if p.UserCap > 0 && p.UserTarget >= p.UserCap {
+		p.UserTarget = p.UserCap - 1
+	}
+	if p.UserHard <= 0 {
+		p.UserHard = 1 << 30 // disabled: no user-message trigger
+	}
+	if p.UserTarget <= 0 {
+		p.UserTarget = 1 << 30
+	}
 }
 
 // Load reads, expands and validates the configuration file.
@@ -187,8 +236,42 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("tenant %q: at least one key is required", tenant.Name)
 		}
 		tenant.UpstreamKey = expand(tenant.UpstreamKey)
-		if tenant.UpstreamKey == "" {
+		// Build the credential pool: upstream_keys when present, else the single
+		// upstream_key. Duplicates and empty entries are dropped so a failover
+		// attempt never retries the same credential twice.
+		pool := make([]string, 0, len(tenant.UpstreamKeys)+1)
+		if tenant.UpstreamKey != "" {
+			pool = append(pool, tenant.UpstreamKey)
+		}
+		for _, k := range tenant.UpstreamKeys {
+			if k = expand(k); k != "" {
+				pool = append(pool, k)
+			}
+		}
+		uniq := make([]string, 0, len(pool))
+		seenKey := map[string]bool{}
+		for _, k := range pool {
+			if !seenKey[k] {
+				seenKey[k] = true
+				uniq = append(uniq, k)
+			}
+		}
+		if len(uniq) == 0 {
 			return nil, fmt.Errorf("tenant %q: upstream_key is empty (env var missing?)", tenant.Name)
+		}
+		tenant.UpstreamKeys = uniq
+		tenant.UpstreamKey = uniq[0]
+		if tenant.KeyCooldownSeconds <= 0 {
+			tenant.KeyCooldownSeconds = 60
+		}
+		if tenant.TransientRetryMax < 0 {
+			tenant.TransientRetryMax = 0
+		}
+		if tenant.TransientRetryMax == 0 {
+			tenant.TransientRetryMax = 2
+		}
+		if tenant.TransientBackoffMillis <= 0 {
+			tenant.TransientBackoffMillis = 400
 		}
 		// Empty user_agent means: forward the client's own User-Agent unchanged.
 		// TurnShield never invents a third-party client identity by default.

@@ -54,6 +54,9 @@ func (s *Server) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 		OutputTokens    int64            `json:"output_tokens"`
 		CacheHitRatio   float64          `json:"cache_hit_ratio"`
 		Clients         map[string]int64 `json:"clients"`
+		UserCap         int              `json:"user_cap"`
+		UserHard        int              `json:"user_hard"`
+		Keys            []keyHealth      `json:"keys"`
 		Latency         struct {
 			Prep     LatencySummary `json:"prep"`
 			Upstream LatencySummary `json:"upstream"`
@@ -79,6 +82,11 @@ func (s *Server) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 		out[len(out)-1].Latency.TTFB = st.ttfb.Summary()
 		out[len(out)-1].Latency.Total = st.total.Summary()
 		out[len(out)-1].Clients = st.clients.snapshot()
+		out[len(out)-1].UserCap = t.Policy.UserCap
+		if t.Policy.UserCap > 0 {
+			out[len(out)-1].UserHard = t.Policy.UserHard
+		}
+		out[len(out)-1].Keys = s.poolFor(&cfg.Tenants[len(out)-1]).snapshot(time.Now())
 	}
 	for _, t := range cfg.Tenants {
 		st := s.tenantStatsFor(t.Name)
@@ -147,7 +155,7 @@ const dashboardHTML = `<!doctype html>
 <main id="main">
  <section class="cards" id="cards"></section>
  <section><table><thead><tr>
-   <th>tenant</th><th>cap / hard / target</th><th>keep</th><th>requests</th><th>folds</th><th>folded turns</th><th>cache hit</th><th>cached tok</th><th>retries</th><th>errors</th>
+   <th>tenant</th><th>cap / hard / target</th><th>user cap / hard</th><th>keys</th><th>keep</th><th>requests</th><th>folds</th><th>folded turns</th><th>cache hit</th><th>cached tok</th><th>retries</th><th>errors</th>
  </tr></thead><tbody id="rows"></tbody></table></section>
  <section><h2>Latency (last 200 requests)</h2>
   <table><thead><tr><th>tenant</th><th>phase</th><th>p50</th><th>p95</th><th>max</th><th>samples</th></tr></thead><tbody id="lat"></tbody></table>
@@ -195,6 +203,15 @@ function render(d){
     var tr = document.createElement("tr");
     tr.appendChild(cell(t.name));
     tr.appendChild(cell(t.cap + " / " + t.hard + " / " + t.target));
+    tr.appendChild(cell(t.user_cap ? (t.user_cap + " / " + t.user_hard) : "off"));
+    var keys = (t.keys || []);
+    var healthy = keys.filter(function(k){ return k.healthy; }).length;
+    var parked = keys.filter(function(k){ return !k.healthy; });
+    var keyCell = cell(healthy + "/" + keys.length + (parked.length
+      ? "  parked " + parked.map(function(k){ return k.fingerprint + " (" + k.reason + ", " + Math.round(k.parked_for_ms/1000) + "s)"; }).join(" ")
+      : ""));
+    if (parked.length) { keyCell.style.color = "#f0b429"; }
+    tr.appendChild(keyCell);
     tr.appendChild(cell(t.keep_turns));
     tr.appendChild(cell(t.requests));
     tr.appendChild(cell(t.folds));

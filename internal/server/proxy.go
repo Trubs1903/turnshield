@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -132,6 +133,12 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	before = stats.Turns
 
 	limit := policy.Target
+	// The relay also caps user messages (20 on XingChi). A fold that keeps 45
+	// turns produces about 45 user messages and would still be refused, so the
+	// kept window is bounded by the user-message target as well.
+	if policy.UserCap > 0 && policy.UserTarget > 2 && limit >= policy.UserTarget {
+		limit = policy.UserTarget - 1
+	}
 	overTokens := policy.MaxInputTokens > 0 && stats.EstimateTokens() > policy.MaxInputTokens
 	if overTokens && limit > 10 {
 		// Token budget mode: fold harder than the turn policy would, because the
@@ -141,8 +148,12 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			limit = 10
 		}
 	}
+	keepTurns := policy.KeepTurns
+	if keepTurns > limit {
+		keepTurns = limit
+	}
 	if wantFold(stats, policy) || overTokens {
-		if res, ok := turns.Fold(body, proto, limit, policy.KeepTurns); ok {
+		if res, ok := turns.Fold(body, proto, limit, keepTurns); ok {
 			body = res.Body
 			folded += res.FoldedTurns
 			transcriptChars += res.Transcript
@@ -155,14 +166,17 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			s.metrics.Counter("turnshield_folded_turns_total", map[string]string{"tenant": tenant.Name}).Add(int64(res.FoldedTurns))
 		}
 	}
-	after = turns.Analyze(body, proto).Turns
-	if after >= policy.Cap && policy.Cap > 0 {
+	afterStats := turns.Analyze(body, proto)
+	after = afterStats.Turns
+	userCapHit := policy.UserCap > 0 && afterStats.UserMsgs >= policy.UserCap
+	if (after >= policy.Cap && policy.Cap > 0) || userCapHit {
 		// A single current turn can be bigger than the provider cap; folding cannot
 		// split it without destroying the request. Surface it instead of hiding it.
 		s.metrics.Counter("turnshield_oversize_requests_total", map[string]string{"tenant": tenant.Name}).Add(1)
 		s.log.Warn("request still at or above the cap after folding",
 			"rid", r.Header.Get("X-Request-Id"), "tenant", tenant.Name,
-			"turns_after", after, "cap", policy.Cap)
+			"turns_after", after, "cap", policy.Cap,
+			"user_msgs_after", afterStats.UserMsgs, "user_cap", policy.UserCap)
 	}
 
 	payload, err := encode(body)
@@ -212,7 +226,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 					s.metrics.Counter("turnshield_retries_total", map[string]string{"tenant": tenant.Name}).Add(1)
 					tstats.Retries.Add(1)
 					retried = true
-					if retryResp, retryErr := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), retryPayload, wantsStream(r, body), r.Header); retryErr == nil {
+					if retryResp, retryErr := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), retryPayload, wantsStream(r, body), r.Header); retryErr == nil {
 						resp = retryResp
 					} else {
 						resp = &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"upstream unreachable on retry"}}`))}
@@ -285,6 +299,47 @@ func recordUsage(s *Server, tenant *config.Tenant, tstats *tenantStats, payload 
 		"cache_hit", report.HitRatio(), "output_tokens", report.OutputTokens,
 		"turns_before", *before, "turns_after", *after,
 	)
+	s.checkCacheQuality(tenant, tstats)
+}
+
+// cachePauseThreshold is the provider's own limit: XingChi pauses an account
+// whose GPT prompt-cache hit rate stays under 55%. The shield reports the same
+// number early, per tenant, so the operator sees the account heading for a pause
+// before the relay does.
+const cachePauseThreshold = 0.55
+
+// checkCacheQuality warns (at most every 5 minutes per tenant) when the running
+// cache-hit ratio is under the provider's pause threshold. It never changes the
+// request: a shield that guessed at cache behaviour would make it worse.
+func (s *Server) checkCacheQuality(tenant *config.Tenant, tstats *tenantStats) {
+	prompt, cached := tstats.PromptTokens.Load(), tstats.CachedTokens.Load()
+	if prompt < 20000 {
+		return // too little traffic to judge, and small prompts skew the ratio
+	}
+	ratio := float64(cached) / float64(prompt)
+	// Gauges are integer: store basis points so 0.5541 becomes 5541 (0.01% steps).
+	s.metrics.Gauge("turnshield_cache_hit_ratio_bp", map[string]string{"tenant": tenant.Name}).Store(int64(ratio * 10000))
+	if ratio >= cachePauseThreshold {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	last := s.cacheWarned[tenant.Name]
+	due := now.Sub(last) > 5*time.Minute
+	if due {
+		if s.cacheWarned == nil {
+			s.cacheWarned = map[string]time.Time{}
+		}
+		s.cacheWarned[tenant.Name] = now
+	}
+	s.mu.Unlock()
+	if !due {
+		return
+	}
+	s.metrics.Counter("turnshield_cache_low_total", map[string]string{"tenant": tenant.Name}).Add(1)
+	s.log.Warn("prompt cache hit rate is under the provider pause threshold",
+		"tenant", tenant.Name, "cache_hit", ratio, "threshold", cachePauseThreshold,
+		"hint", "keep client session_id/prompt_cache_key and avoid one-shot probes on the same account")
 }
 
 // captureBuffer keeps the last bytes of a response so usage can be parsed
@@ -333,7 +388,7 @@ func (s *Server) serveProbe(w http.ResponseWriter, r *http.Request, tenant *conf
 		}
 	}
 
-	resp, err := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, false, r.Header)
+	resp, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, false, r.Header)
 	if err != nil {
 		if r.Context().Err() != nil {
 			return 499
@@ -401,7 +456,7 @@ func advertiseContextLength(body []byte, ctx int) []byte {
 
 // forwardRaw proxies a body the shield does not understand.
 func (s *Server) forwardRaw(w http.ResponseWriter, r *http.Request, tenant *config.Tenant, proto turns.Protocol, raw []byte, retried *bool) int {
-	resp, err := s.do(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, wantsStream(r, nil), r.Header)
+	resp, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, wantsStream(r, nil), r.Header)
 	if err != nil {
 		if r.Context().Err() != nil {
 			return 499
@@ -433,7 +488,15 @@ func countsAsError(status int) bool {
 }
 
 func wantFold(stats turns.Stats, policy config.Policy) bool {
-	return stats.Turns >= policy.Hard
+	if stats.Turns >= policy.Hard {
+		return true
+	}
+	// Independent user-message cap: relays reject "more than 20 user messages"
+	// even when the model-turn count is comfortably below its own limit.
+	if policy.UserCap > 0 && policy.UserHard > 0 && stats.UserMsgs >= policy.UserHard {
+		return true
+	}
+	return false
 }
 
 // overBudget reports whether the request exceeds a tenant's context budget.
@@ -486,36 +549,148 @@ func flushCopy(w http.ResponseWriter, body io.Reader, tee io.Writer, started tim
 	}
 }
 
-// transientStatus lists upstream answers worth one automatic retry.
+// transientStatus lists upstream answers worth another attempt, either on the
+// same key or on the next credential of the pool.
 var transientStatus = map[int]bool{
-	429: true, 500: true, 502: true, 503: true, 504: true, 529: true,
+	408: true, 409: true, 425: true, 429: true,
+	500: true, 502: true, 503: true, 504: true, 529: true,
 }
 
-// withTransientRetry retries a single time on network errors and on upstream
-// overload, which keeps long agent turns alive across short provider hiccups.
-func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool, clientHeaders http.Header) (*http.Response, error) {
-	resp, err := s.do(ctx, tenant, method, path, payload, stream, clientHeaders)
-	if err != nil {
-		s.metrics.Counter("turnshield_transient_retries_total", map[string]string{"tenant": tenant.Name, "reason": "network"}).Add(1)
-		select {
-		case <-time.After(250 * time.Millisecond):
-		case <-ctx.Done():
-			return nil, ctx.Err()
+// retryableBodyHints catch relays that report a provider fault as HTTP 400.
+// XingChi answers {"type":"billing_service_error"} or {"type":"upstream_error"}
+// with status 400, so judging by the status code alone would surface a
+// transient fault to the client as if the request were wrong.
+var retryableBodyHints = []string{
+	"billing_service_error", "upstream_error", "temporarily unavailable",
+	"overloaded", "rate limit", "rate_limit", "please retry", "try again",
+	// XingChi pauses an account whose prompt-cache hit rate falls under 55%.
+	// Another credential in the pool is the only way around it, and the paused
+	// one must stay parked long enough for the window to pass.
+	"openai_low_cache_paused", "low_cache",
+}
+
+// cooldownFor parks a failing credential for a period that matches the fault.
+// A billing blip clears in about a minute; a cache-quality pause lasts a window,
+// so retrying it every minute only burns quota and hides the real cause.
+func cooldownFor(reason string, base time.Duration) time.Duration {
+	switch {
+	case strings.Contains(reason, "openai_low_cache_paused"), strings.Contains(reason, "low_cache"):
+		return 15 * time.Minute
+	case strings.Contains(reason, "status_429"):
+		return 2 * time.Minute
+	}
+	return base
+}
+
+func retryableBody(body []byte) (string, bool) {
+	lower := strings.ToLower(string(body))
+	for _, hint := range retryableBodyHints {
+		if strings.Contains(lower, hint) {
+			return hint, true
 		}
-		return s.do(ctx, tenant, method, path, payload, stream, clientHeaders)
 	}
-	if !transientStatus[resp.StatusCode] {
-		return resp, nil
-	}
-	s.metrics.Counter("turnshield_transient_retries_total", map[string]string{"tenant": tenant.Name, "reason": "status"}).Add(1)
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	return "", false
+}
+
+// peekBody reads a bounded prefix and puts it back, so a retry decision can
+// look at the error payload without consuming the response.
+func peekBody(resp *http.Response, limit int64) []byte {
+	buf, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
 	resp.Body.Close()
-	select {
-	case <-time.After(500 * time.Millisecond):
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	resp.Body = io.NopCloser(bytes.NewReader(buf))
+	return buf
+}
+
+// backoffFor returns the delay before attempt n+1: exponential, jittered so a
+// fleet of clients does not hit a recovering provider in lockstep.
+func backoffFor(base time.Duration, attempt int) time.Duration {
+	if base <= 0 {
+		base = 400 * time.Millisecond
 	}
-	return s.do(ctx, tenant, method, path, payload, stream, clientHeaders)
+	d := base << (attempt - 1)
+	if d > 8*time.Second {
+		d = 8 * time.Second
+	}
+	jitter := time.Duration(time.Now().UnixNano()%int64(d/2+1)) - d/4
+	return d + jitter
+}
+
+// withTransientRetry walks the tenant's credential pool. A dead, throttled or
+// billing-broken key is parked for its cooldown and the request moves to the
+// next one, so a provider hiccup does not reach the client at all. This is the
+// part Magpie's turn guard deliberately leaves out: it forwards inference once
+// and returns whatever the relay said.
+func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool, clientHeaders http.Header) (*http.Response, error) {
+	pool := s.poolFor(tenant)
+	cooldown := time.Duration(tenant.KeyCooldownSeconds) * time.Second
+	maxAttempts := tenant.TransientRetryMax
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastResp *http.Response
+	var lastErr error
+	attempt := 0
+	for _, key := range pool.order(time.Now()) {
+		if attempt >= maxAttempts {
+			break
+		}
+		attempt++
+		resp, err := s.do(ctx, tenant, key, method, path, payload, stream, clientHeaders)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			pool.fail(key, "network", cooldown, time.Now())
+			s.metrics.Counter("turnshield_key_failover_total", map[string]string{"tenant": tenant.Name, "reason": "network"}).Add(1)
+			lastErr = err
+			if err := sleepCtx(ctx, backoffFor(time.Duration(tenant.TransientBackoffMillis)*time.Millisecond, attempt)); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		reason := ""
+		if transientStatus[resp.StatusCode] {
+			reason = "status_" + strconv.Itoa(resp.StatusCode)
+		} else if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			if hint, ok := retryableBody(peekBody(resp, 64<<10)); ok {
+				reason = "body_" + hint
+			}
+		}
+		if reason == "" {
+			pool.ok(key, time.Now())
+			return resp, nil
+		}
+		park := cooldownFor(reason, cooldown)
+		pool.fail(key, reason, park, time.Now())
+		s.metrics.Counter("turnshield_key_failover_total", map[string]string{"tenant": tenant.Name, "reason": reason}).Add(1)
+		s.log.Warn("upstream credential parked, trying the next one",
+			"tenant", tenant.Name, "key", fingerprint(key), "reason", reason, "attempt", attempt)
+		lastResp = resp
+		if err := sleepCtx(ctx, backoffFor(time.Duration(tenant.TransientBackoffMillis)*time.Millisecond, attempt)); err != nil {
+			return nil, err
+		}
+	}
+	if lastResp != nil {
+		return lastResp, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no upstream credential available")
+	}
+	return nil, lastErr
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func tenantName(t *config.Tenant) string {

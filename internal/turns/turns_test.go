@@ -296,3 +296,22 @@ func TestNormalizeLeavesForeignProtocolsAlone(t *testing.T) {
 		t.Fatal("Responses body should be normalized")
 	}
 }
+
+// XingChi caps user messages as well as model turns: a history with 21 user
+// messages is refused even when it has almost no assistant turns. The counter
+// must ignore tool output, which also carries role=user in some clients.
+func TestAnalyzeCountsUserMessagesOnly(t *testing.T) {
+	body := map[string]any{"input": []any{
+		map[string]any{"role": "user", "content": "one"},
+		map[string]any{"role": "assistant", "content": "a"},
+		map[string]any{"type": "function_call_output", "role": "user", "content": "tool"},
+		map[string]any{"role": "user", "content": "two"},
+	}}
+	got := Analyze(body, Responses)
+	if got.UserMsgs != 2 {
+		t.Fatalf("user messages = %d, want 2", got.UserMsgs)
+	}
+	if got.Turns != 1 {
+		t.Fatalf("turns = %d, want 1", got.Turns)
+	}
+}

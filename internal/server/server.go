@@ -42,19 +42,22 @@ var hopHeaders = map[string]bool{
 
 // Server is the shield.
 type Server struct {
-	cfgPtr   atomic.Pointer[config.Config]
-	client   *http.Client
-	metrics  *metrics.Registry
-	log      *slog.Logger
-	mu       sync.RWMutex
-	limiters map[string]*limiter
-	stats    map[string]*tenantStats
-	inflight atomic.Int64
-	started  time.Time
-	probeMu  sync.Mutex
-	probes   map[string]probeEntry
-	activeMu sync.Mutex
-	active   map[string]activeRequest
+	cfgPtr      atomic.Pointer[config.Config]
+	client      *http.Client
+	metrics     *metrics.Registry
+	log         *slog.Logger
+	mu          sync.RWMutex
+	limiters    map[string]*limiter
+	stats       map[string]*tenantStats
+	poolsMu     sync.Mutex
+	pools       map[string]*keyPool
+	cacheWarned map[string]time.Time
+	inflight    atomic.Int64
+	started     time.Time
+	probeMu     sync.Mutex
+	probes      map[string]probeEntry
+	activeMu    sync.Mutex
+	active      map[string]activeRequest
 }
 
 // tenantStats are per-tenant counters shown by /admin/stats.
@@ -203,6 +206,7 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 		log:      logger,
 		limiters: map[string]*limiter{},
 		stats:    map[string]*tenantStats{},
+		pools:    map[string]*keyPool{},
 		probes:   map[string]probeEntry{},
 		started:  time.Now(),
 	}
@@ -398,7 +402,7 @@ func forwardableHeaders(in, out http.Header) {
 }
 
 // do performs one upstream exchange. The caller owns the response body.
-func (s *Server) do(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool, clientHeaders http.Header) (*http.Response, error) {
+func (s *Server) do(ctx context.Context, tenant *config.Tenant, key, method, path string, payload []byte, stream bool, clientHeaders http.Header) (*http.Response, error) {
 	target := s.cfg().Upstream + strings.TrimPrefix(path, "/v1")
 	var body io.Reader
 	if len(payload) > 0 {
@@ -412,7 +416,7 @@ func (s *Server) do(ctx context.Context, tenant *config.Tenant, method, path str
 	if req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Authorization", "Bearer "+tenant.UpstreamKey)
+	req.Header.Set("Authorization", "Bearer "+key)
 	// Identity honesty: by default the client's own User-Agent is forwarded
 	// unchanged. TurnShield never impersonates another vendor's client.
 	agent := tenant.UserAgent

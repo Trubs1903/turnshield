@@ -1,0 +1,154 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/local/turnshield/internal/config"
+	"github.com/local/turnshield/internal/turns"
+)
+
+// The relay caps user messages independently of model turns. A history with 18
+// user messages and few assistant turns must fold before it is forwarded, and
+// the folded request must stay under the cap.
+func TestFoldsOnUserMessageCap(t *testing.T) {
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp","object":"response","output":[]}`))
+	}, 0, func(cfg *config.Config) {
+		cfg.Defaults.UserCap, cfg.Defaults.UserHard, cfg.Defaults.UserTarget = 20, 16, 8
+		cfg.Tenants[0].UserCap, cfg.Tenants[0].UserHard, cfg.Tenants[0].UserTarget = 20, 16, 8
+	})
+
+	items := make([]any, 0, 40)
+	for i := 0; i < 24; i++ {
+		items = append(items,
+			map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "question"}}},
+			map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "answer"}}},
+		)
+	}
+	resp := rig.post(t, "/v1/responses", map[string]any{"model": "m", "input": items}, "shk_test", false)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if resp.Header.Get("X-TurnShield-Folded") == "" {
+		t.Fatal("expected a fold on the user-message cap")
+	}
+	sent, _ := rig.lastBody.Load().(map[string]any)
+	if sent == nil {
+		t.Fatal("upstream saw no body")
+	}
+	got := turns.Analyze(sent, turns.Responses)
+	if got.UserMsgs >= 20 {
+		t.Fatalf("forwarded %d user messages, cap is 20", got.UserMsgs)
+	}
+}
+
+// A billing or overload fault on one credential must not reach the client: the
+// request moves to the next key in the pool and the parked key is reported.
+func TestFailsOverToNextCredential(t *testing.T) {
+	var primaryCalls, backupCalls atomic.Int64
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer key-one" {
+			primaryCalls.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"Billing service temporarily unavailable.","type":"billing_service_error"}}`))
+			return
+		}
+		backupCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp","object":"response","output":[]}`))
+	}, 0, func(cfg *config.Config) {
+		cfg.Tenants[0].UpstreamKeys = []string{"key-one", "key-two"}
+		cfg.Tenants[0].UpstreamKey = "key-one"
+		cfg.Tenants[0].KeyCooldownSeconds = 60
+		cfg.Tenants[0].TransientRetryMax = 2
+		cfg.Tenants[0].TransientBackoffMillis = 1
+	})
+
+	body := map[string]any{"model": "m", "input": []any{
+		map[string]any{"type": "message", "role": "user", "content": "hi"},
+	}}
+	resp := rig.post(t, "/v1/responses", body, "shk_test", false)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 after failover", resp.StatusCode)
+	}
+	if primaryCalls.Load() != 1 || backupCalls.Load() != 1 {
+		t.Fatalf("calls primary=%d backup=%d, want 1 and 1", primaryCalls.Load(), backupCalls.Load())
+	}
+
+	// The parked key is skipped on the following request: the backup answers
+	// first, so the client does not pay the billing failure again.
+	resp2 := rig.post(t, "/v1/responses", body, "shk_test", false)
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("second status = %d, want 200", resp2.StatusCode)
+	}
+	if primaryCalls.Load() != 1 {
+		t.Fatalf("parked key was retried immediately (calls=%d)", primaryCalls.Load())
+	}
+}
+
+// A relay that reports a provider fault inside an HTTP 400 body must still be
+// treated as retryable, otherwise the fault is blamed on the client request.
+func TestRetryableBodyClassification(t *testing.T) {
+	cases := map[string]bool{
+		`{"error":{"type":"billing_service_error"}}`:                              true,
+		`{"error":{"message":"Upstream request failed","type":"upstream_error"}}`: true,
+		`{"error":{"message":"invalid model"}}`:                                   false,
+		`{"error":{"type":"invalid_request_error"}}`:                              false,
+	}
+	for body, want := range cases {
+		if _, got := retryableBody([]byte(body)); got != want {
+			t.Fatalf("%s -> retryable=%v, want %v", body, got, want)
+		}
+	}
+}
+
+func TestBackoffGrowsAndIsBounded(t *testing.T) {
+	base := 100 * time.Millisecond
+	if d := backoffFor(base, 1); d < 50*time.Millisecond || d > 200*time.Millisecond {
+		t.Fatalf("attempt 1 delay = %v", d)
+	}
+	if d := backoffFor(base, 6); d > 9*time.Second {
+		t.Fatalf("attempt 6 delay = %v, must stay bounded", d)
+	}
+	if backoffFor(base, 3) <= backoffFor(base, 1)/2 {
+		t.Fatal("backoff should grow with attempts")
+	}
+}
+
+// The pool never exposes a credential: the admin view only carries a short
+// fingerprint, so a dashboard screenshot cannot leak a provider key.
+func TestKeyPoolSnapshotDoesNotLeakKeys(t *testing.T) {
+	pool := newKeyPool([]string{"sk-live-secret-one", "sk-live-secret-two"})
+	pool.fail("sk-live-secret-one", "status_503", time.Minute, time.Now())
+	raw, err := json.Marshal(pool.snapshot(time.Now()))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(raw), "sk-live-secret") {
+		t.Fatalf("snapshot leaked a key: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"healthy":false`) {
+		t.Fatalf("parked key not reported: %s", raw)
+	}
+}
+
+// XingChi pauses an account whose prompt-cache hit rate drops below 55% and
+// answers 429 openai_low_cache_paused. That is not a per-request fault: the
+// credential must be parked for a window, not retried every minute.
+func TestLowCachePauseParksTheKey(t *testing.T) {
+	if d := cooldownFor("body_openai_low_cache_paused", time.Minute); d < 10*time.Minute {
+		t.Fatalf("parked %v, want a long window", d)
+	}
+	if d := cooldownFor("status_503", time.Minute); d != time.Minute {
+		t.Fatalf("status_503 parked %v, want the base cooldown", d)
+	}
+	if _, ok := retryableBody([]byte(`{"code":"openai_low_cache_paused","type":"permission_error"}`)); !ok {
+		t.Fatal("openai_low_cache_paused must be recognised as a credential fault")
+	}
+}

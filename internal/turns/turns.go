@@ -45,6 +45,11 @@ type Stats struct {
 	Calls      int
 	Items      int // input/messages entries
 	Bytes      int // rough size of the conversation payload
+	// UserMsgs is a second cap some relays enforce independently: "input holds
+	// more than 20 user messages" is rejected even when the turn count is fine.
+	// Codex-style histories mix user messages with function_call_output, so this
+	// counter only looks at role=user text turns, never tool output.
+	UserMsgs int
 }
 
 // EstimateTokens is a cheap, conservative token estimate (4 bytes per token).
@@ -138,6 +143,9 @@ func Analyze(body map[string]any, proto Protocol) Stats {
 		if isAssistantItem(item) {
 			stats.Assistants++
 		}
+		if isUserMessage(item) {
+			stats.UserMsgs++
+		}
 		stats.Calls += callCount(item)
 	}
 	stats.Turns = stats.Assistants + stats.Calls
@@ -165,6 +173,19 @@ func isPrefix(m map[string]any) bool {
 // isUserBoundary reports whether an item starts a new conversation turn. Tool
 // results never start a turn, so folding on these boundaries keeps every
 // function call next to its result.
+// isUserMessage reports whether an item is a real user turn: role=user with
+// text, not a tool result and not a function_call_output carrier.
+func isUserMessage(item map[string]any) bool {
+	if str(item, "role") != "user" {
+		return false
+	}
+	switch str(item, "type") {
+	case "function_call_output", "computer_call_output", "tool_result":
+		return false
+	}
+	return true
+}
+
 // hasUserMessage reports whether any item in the given turns is a user message.
 func hasUserMessage(turns [][]any) bool {
 	for _, turn := range turns {
