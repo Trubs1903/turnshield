@@ -165,6 +165,18 @@ func isPrefix(m map[string]any) bool {
 // isUserBoundary reports whether an item starts a new conversation turn. Tool
 // results never start a turn, so folding on these boundaries keeps every
 // function call next to its result.
+// hasUserMessage reports whether any item in the given turns is a user message.
+func hasUserMessage(turns [][]any) bool {
+	for _, turn := range turns {
+		for _, raw := range turn {
+			if str(asMap(raw), "role") == "user" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isUserBoundary(m map[string]any) bool {
 	if str(m, "role") != "user" {
 		return false
@@ -408,6 +420,18 @@ func Fold(body map[string]any, proto Protocol, limit, keepTurns int) (Result, bo
 		keptCount += cost
 		keptTurns++
 		keepFrom = i
+	}
+
+	// Never fold the whole conversation away. The provider sees a request with no
+	// current turn, the model loses the "act now" framing and the prompt cache is
+	// reset; the live log showed "turns 156->0" from exactly this.
+	if keepFrom >= len(parts.turns) {
+		keepFrom = len(parts.turns) - 1
+	}
+	// The kept window must contain a user message, otherwise the model has no
+	// instruction to answer. Walk back until one is included (or nothing is left).
+	for keepFrom > 0 && !hasUserMessage(parts.turns[keepFrom:]) {
+		keepFrom--
 	}
 	if keepFrom == 0 || keepFrom == len(parts.turns) {
 		return res, false

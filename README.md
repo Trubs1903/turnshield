@@ -555,6 +555,10 @@ ships no impersonating default.
 - Only JSON object bodies are folded; everything else is proxied untouched.
 - Cache numbers exist only if the provider reports `usage`.
 - TurnShield cannot raise a provider's cap; it can only keep requests under it.
+- The **current turn is never folded**. If a single turn is itself at or above the
+  cap (hundreds of tool calls in one exchange), the guard keeps it structured and
+  emits `turnshield_oversize_requests_total` plus a warning log instead of
+  breaking the request.
 
 ---
 

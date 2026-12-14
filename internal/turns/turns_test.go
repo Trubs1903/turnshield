@@ -239,3 +239,44 @@ func flatten(v any) string {
 	raw, _ := json.Marshal(v)
 	return string(raw)
 }
+
+func TestFoldNeverRemovesTheCurrentTurn(t *testing.T) {
+	// One small turn plus one enormous trailing turn: the old code could fold
+	// everything and forward a request with zero counted turns ("156 -> 0").
+	items := []any{
+		map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "start"}}},
+	}
+	items = append(items,
+		map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "working"}}},
+		map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "please continue"}}},
+	)
+	// the last turn carries far more than the limit
+	for i := 0; i < 160; i++ {
+		id := fmt.Sprintf("c%d", i)
+		items = append(items,
+			map[string]any{"type": "function_call", "name": "bash", "call_id": id, "arguments": "{}"},
+			map[string]any{"type": "function_call_output", "call_id": id, "output": "ok"},
+		)
+	}
+	res, ok := Fold(map[string]any{"input": items}, Responses, 20, 10)
+	if !ok {
+		t.Fatal("expected a fold")
+	}
+	if res.After.Turns < 1 {
+		t.Fatalf("folded everything away: %d -> %d", res.Before.Turns, res.After.Turns)
+	}
+	// the instruction to the model must still be structured, not only transcript
+	found := false
+	for _, raw := range asSlice(res.Body["input"]) {
+		item := asMap(raw)
+		if str(item, "role") == "user" && strings.Contains(text(item), "please continue") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("current user instruction is no longer a structured message")
+	}
+	if !res.Lossless {
+		t.Fatal("fold must stay lossless")
+	}
+}

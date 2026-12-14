@@ -128,6 +128,14 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	after = turns.Analyze(body, proto).Turns
+	if after >= policy.Cap && policy.Cap > 0 {
+		// A single current turn can be bigger than the provider cap; folding cannot
+		// split it without destroying the request. Surface it instead of hiding it.
+		s.metrics.Counter("turnshield_oversize_requests_total", map[string]string{"tenant": tenant.Name}).Add(1)
+		s.log.Warn("request still at or above the cap after folding",
+			"rid", r.Header.Get("X-Request-Id"), "tenant", tenant.Name,
+			"turns_after", after, "cap", policy.Cap)
+	}
 
 	payload, err := encode(body)
 	if err != nil {
