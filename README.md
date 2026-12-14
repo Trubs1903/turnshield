@@ -611,6 +611,26 @@ streaming pass-through, retry-on-limit, and losslessness through the full proxy.
 
 ---
 
+### 19.x Latency percentiles
+
+`/admin/stats` and the dashboard (`/admin/ui`) report, per tenant, the last 200
+requests as p50 / p95 / max for four phases:
+
+| phase | meaning |
+|---|---|
+| `prep` | time TurnShield spends parsing, folding and re-encoding |
+| `upstream` | provider time until response headers arrive |
+| `ttfb` | time until the client sees the first streamed byte |
+| `total` | whole request, including the streamed answer |
+
+The same numbers are exported to Prometheus as
+`turnshield_latency_p50_ms` and `turnshield_latency_p95_ms` with
+`tenant` and `phase` labels, so you can alert on provider slowness instead of
+guessing from user complaints.
+
+Also: `stream_idle_timeout_seconds` is now recommended at `60`–`90` for providers
+that occasionally stall mid-stream.
+
 ### 19.x Where the latency actually goes
 
 Measured against a real provider with an 80k-token conversation:

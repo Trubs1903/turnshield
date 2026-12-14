@@ -35,6 +35,15 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		if tenant != nil && countsAsError(status) {
 			s.tenantStatsFor(tenant.Name).Errors.Add(1)
 		}
+		// Latency samples are taken here, after the stream finished: recording them
+		// earlier made ttfb and total always zero because the copy had not run yet.
+		if tenant != nil && r.Method == http.MethodPost {
+			ts := s.tenantStatsFor(tenant.Name)
+			ts.prep.Add(prepMs)
+			ts.upstream.Add(upstreamMs)
+			ts.ttfb.Add(ttfbMs)
+			ts.total.Add(time.Since(started).Milliseconds())
+		}
 		s.metrics.Counter("turnshield_requests_total", map[string]string{
 			"tenant": tenantName(tenant), "protocol": proto.String(),
 			"status": strconv.Itoa(status),
@@ -214,7 +223,6 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(status)
 
 	var capture captureBuffer
-	firstByte := time.Now()
 	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		// Watchdog: a provider that goes completely silent mid-stream would hold the
 		// client for minutes. Abort the stream instead so the client can retry.
@@ -228,7 +236,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			})
 			defer idle.Stop()
 		}
-		flushCopy(w, resp.Body, &capture, firstByte, &ttfbMs, idle, time.Duration(s.cfg().StreamIdleTimeoutSeconds)*time.Second)
+		// ttfb is measured from the client's request, not from the upstream headers,
+		// so it reflects what the client actually waits for.
+		flushCopy(w, resp.Body, &capture, started, &ttfbMs, idle, time.Duration(s.cfg().StreamIdleTimeoutSeconds)*time.Second)
 		recordUsage(s, tenant, tstats, capture.Bytes(), true, &before, &after, r)
 		return
 	}

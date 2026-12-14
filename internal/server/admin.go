@@ -53,6 +53,12 @@ func (s *Server) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 		CachedTokens    int64   `json:"cached_tokens"`
 		OutputTokens    int64   `json:"output_tokens"`
 		CacheHitRatio   float64 `json:"cache_hit_ratio"`
+		Latency         struct {
+			Prep     LatencySummary `json:"prep"`
+			Upstream LatencySummary `json:"upstream"`
+			TTFB     LatencySummary `json:"ttfb"`
+			Total    LatencySummary `json:"total"`
+		} `json:"latency"`
 	}
 	out := make([]tenantView, 0, len(cfg.Tenants))
 	for _, t := range cfg.Tenants {
@@ -67,6 +73,18 @@ func (s *Server) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 			OutputTokens:  st.OutputTokens.Load(),
 			CacheHitRatio: ratio(st.CachedTokens.Load(), st.PromptTokens.Load()),
 		})
+		out[len(out)-1].Latency.Prep = st.prep.Summary()
+		out[len(out)-1].Latency.Upstream = st.upstream.Summary()
+		out[len(out)-1].Latency.TTFB = st.ttfb.Summary()
+		out[len(out)-1].Latency.Total = st.total.Summary()
+	}
+	for _, t := range cfg.Tenants {
+		st := s.tenantStatsFor(t.Name)
+		for phase, w := range map[string]*latencyWindow{"prep": st.prep, "upstream": st.upstream, "ttfb": st.ttfb, "total": st.total} {
+			sum := w.Summary()
+			s.metrics.Gauge("turnshield_latency_p50_ms", map[string]string{"tenant": t.Name, "phase": phase}).Store(sum.P50)
+			s.metrics.Gauge("turnshield_latency_p95_ms", map[string]string{"tenant": t.Name, "phase": phase}).Store(sum.P95)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":  Version,
@@ -102,6 +120,7 @@ const dashboardHTML = `<!doctype html>
  body{margin:0;font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#0b0e14;color:#e6e9ef}
  header{padding:20px 24px;border-bottom:1px solid #1d2330;display:flex;gap:16px;align-items:baseline;flex-wrap:wrap}
  h1{font-size:16px;margin:0;letter-spacing:.2px}
+ h2{font-size:13px;margin:0 0 10px;color:#8b95a7;font-weight:500;text-transform:uppercase;letter-spacing:.04em}
  .muted{color:#8b95a7;font-size:12px}
  main{padding:20px 24px;display:grid;gap:18px}
  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
@@ -127,6 +146,10 @@ const dashboardHTML = `<!doctype html>
  <section><table><thead><tr>
    <th>tenant</th><th>cap / hard / target</th><th>keep</th><th>requests</th><th>folds</th><th>folded turns</th><th>cache hit</th><th>cached tok</th><th>retries</th><th>errors</th>
  </tr></thead><tbody id="rows"></tbody></table></section>
+ <section><h2>Latency (last 200 requests)</h2>
+  <table><thead><tr><th>tenant</th><th>phase</th><th>p50</th><th>p95</th><th>max</th><th>samples</th></tr></thead><tbody id="lat"></tbody></table>
+  <p class="muted">prep = shield work, upstream = provider time to headers, ttfb = first streamed byte, total = whole request.</p>
+ </section>
 </main>
 <footer>Auto-refresh 3s · <span id="ts"></span></footer>
 <script>
@@ -177,6 +200,22 @@ function render(d){
     tr.appendChild(cell(t.retries));
     tr.appendChild(cell(t.errors));
     body.appendChild(tr);
+  });
+  var lat = document.getElementById("lat");
+  lat.replaceChildren();
+  d.tenants.forEach(function(t){
+    var L = t.latency || {};
+    ["prep","upstream","ttfb","total"].forEach(function(phase){
+      var s2 = L[phase] || {p50_ms:0,p95_ms:0,max_ms:0,samples:0};
+      var tr = document.createElement("tr");
+      tr.appendChild(cell(t.name));
+      tr.appendChild(cell(phase));
+      tr.appendChild(cell(s2.p50_ms + " ms"));
+      tr.appendChild(cell(s2.p95_ms + " ms"));
+      tr.appendChild(cell(s2.max_ms + " ms"));
+      tr.appendChild(cell(s2.samples));
+      lat.appendChild(tr);
+    });
   });
   document.getElementById("ts").textContent = new Date().toLocaleTimeString();
 }

@@ -593,6 +593,23 @@ deploy/                加固的 systemd 单元
 
 ---
 
+### 19.x 延迟分位数
+
+`/admin/stats` 与仪表盘（`/admin/ui`）会按租户给出最近 200 次请求的四个阶段
+p50 / p95 / max：
+
+| 阶段 | 含义 |
+|---|---|
+| `prep` | TurnShield 解析、折叠、重新编码所花时间 |
+| `upstream` | 上游返回响应头之前的耗时 |
+| `ttfb` | 客户端看到第一个流式字节的耗时 |
+| `total` | 整个请求（含流式回答） |
+
+同样的数字以 `turnshield_latency_p50_ms`、`turnshield_latency_p95_ms` 导出到
+Prometheus，带 `tenant` 与 `phase` 标签，便于对上游变慢直接告警，而不是靠用户抱怨判断。
+
+另外：对偶尔中途卡住的服务商，建议把 `stream_idle_timeout_seconds` 设为 `60`–`90`。
+
 ### 19.x 延迟到底花在哪里
 
 在真实服务商、约 8 万 token 会话下实测：

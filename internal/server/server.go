@@ -65,6 +65,20 @@ type tenantStats struct {
 	PromptTokens    atomic.Int64
 	CachedTokens    atomic.Int64
 	OutputTokens    atomic.Int64
+
+	prep     *latencyWindow
+	upstream *latencyWindow
+	ttfb     *latencyWindow
+	total    *latencyWindow
+}
+
+func newTenantStats() *tenantStats {
+	return &tenantStats{
+		prep:     newLatencyWindow(defaultWindowSize),
+		upstream: newLatencyWindow(defaultWindowSize),
+		ttfb:     newLatencyWindow(defaultWindowSize),
+		total:    newLatencyWindow(defaultWindowSize),
+	}
 }
 
 func (s *Server) cfg() *config.Config { return s.cfgPtr.Load() }
@@ -89,7 +103,7 @@ func (s *Server) tenantStatsFor(name string) *tenantStats {
 	if st, ok := s.stats[name]; ok {
 		return st
 	}
-	st = &tenantStats{}
+	st = newTenantStats()
 	s.stats[name] = st
 	return st
 }
