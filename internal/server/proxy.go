@@ -682,6 +682,10 @@ func cooldownFor(reason string, base time.Duration) time.Duration {
 		return 15 * time.Minute
 	case strings.Contains(reason, "status_429"):
 		return 2 * time.Minute
+	case strings.Contains(reason, "upstream_error"):
+		// A provider-wide fault, not a credential fault: keep the key in rotation,
+		// just let a sibling try first for a few seconds.
+		return 10 * time.Second
 	case strings.Contains(reason, "balance"), strings.Contains(reason, "quota"),
 		strings.Contains(reason, "billing"), strings.Contains(reason, "channel"):
 		// Balance and plan faults do not clear in a minute: park for a window

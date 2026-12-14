@@ -336,3 +336,12 @@ func TestKeyHealthIsSharedAcrossTenants(t *testing.T) {
 		t.Fatal("recovering the key in one tenant must clear it for both")
 	}
 }
+
+// upstream_error is the relay's own upstream failing, not the credential, so it
+// must not park a key for long: a 30 minute park on a provider-wide fault would
+// take every key out of rotation.
+func TestUpstreamErrorParksBriefly(t *testing.T) {
+	if d := cooldownFor("body_upstream_error", time.Minute); d > 30*time.Second {
+		t.Fatalf("upstream_error parked %v, want a short window", d)
+	}
+}
