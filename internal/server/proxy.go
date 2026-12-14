@@ -28,7 +28,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	transcriptChars, lossless, cacheKeySet := 0, false, false
 
 	defer func() {
-		if status >= 400 && status != 499 && tenant != nil {
+		// "errors" means real failures, not probe noise: upstream 404s come from
+		// endpoints a client guesses (/v1/props, /v1/models/<unknown>) and are
+		// normal traffic. Count only faults the operator can act on.
+		if tenant != nil && countsAsError(status) {
 			s.tenantStatsFor(tenant.Name).Errors.Add(1)
 		}
 		s.metrics.Counter("turnshield_requests_total", map[string]string{
@@ -271,6 +274,18 @@ func (s *Server) forwardRaw(w http.ResponseWriter, r *http.Request, tenant *conf
 	}
 	_, _ = io.Copy(w, resp.Body)
 	return resp.StatusCode
+}
+
+// countsAsError reports whether a status deserves the per-tenant error counter.
+func countsAsError(status int) bool {
+	switch {
+	case status >= 500:
+		return true
+	case status == http.StatusTooManyRequests, status == http.StatusUnauthorized,
+		status == http.StatusForbidden:
+		return true
+	}
+	return false
 }
 
 func wantFold(stats turns.Stats, policy config.Policy) bool {

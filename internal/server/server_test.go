@@ -406,3 +406,40 @@ func TestDashboardServesNoSecrets(t *testing.T) {
 		t.Fatal("dashboard must not leak a referrer")
 	}
 }
+
+func TestErrorCounterIgnoresProbeNoise(t *testing.T) {
+	status := 404
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+	}, 0, func(c *config.Config) { c.AdminToken = "adm" })
+
+	admin := func() map[string]any {
+		req, _ := http.NewRequest(http.MethodGet, rig.shield.URL+"/admin/stats", nil)
+		req.Header.Set("Authorization", "Bearer adm")
+		resp, err := rig.shield.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+	errorsOf := func() float64 {
+		tenants := admin()["tenants"].([]any)
+		return tenants[0].(map[string]any)["errors"].(float64)
+	}
+
+	for i := 0; i < 3; i++ { // three 404 probes
+		rig.post(t, "/v1/responses", responsesBody(1, 1), "shk_test", false).Body.Close()
+	}
+	if got := errorsOf(); got != 0 {
+		t.Fatalf("404 must not count as an error, got %v", got)
+	}
+
+	status = 500
+	rig.post(t, "/v1/responses", responsesBody(1, 1), "shk_test", false).Body.Close()
+	if got := errorsOf(); got != 1 {
+		t.Fatalf("500 must count as an error, got %v", got)
+	}
+}

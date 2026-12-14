@@ -359,6 +359,10 @@ curl -s localhost:8788/metrics | head
 | `turnshield_upstream_seconds` | histogram | — |
 | `turnshield_uptime_seconds` | gauge | — |
 
+`/admin/stats` 中每租户的 `errors` 只统计需要处理的故障：`5xx`、`401`、`403`、`429`。
+上游 `404` 属于正常探测流量（客户端会试探 `/v1/props`、`/v1/models/<未知>`），它们仍可在
+`turnshield_requests_total` 中看到，但不会污染错误计数。
+
 ### 日志
 
 每个请求一行 JSON，每次用量报告一行：

@@ -359,6 +359,11 @@ Unknown keys are rejected at load time so typos fail fast instead of silently de
 | `turnshield_upstream_seconds` | histogram | — |
 | `turnshield_uptime_seconds` | gauge | — |
 
+The per-tenant `errors` counter in `/admin/stats` counts only actionable faults:
+`5xx`, `401`, `403` and `429`. Upstream `404`s are normal probe traffic (clients
+guess `/v1/props`, `/v1/models/<unknown>`) and are visible in
+`turnshield_requests_total` without inflating the error counter.
+
 ### Logs
 
 One JSON line per request and one per usage report:
