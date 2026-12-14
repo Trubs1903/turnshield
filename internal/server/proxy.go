@@ -674,6 +674,9 @@ var retryableBodyHints = []string{
 	"insufficient dedicated balance", "insufficient balance", "billing_error",
 	"insufficient_quota", "insufficient quota", "exceeded your current quota",
 	"no available channel", "channel not available",
+	// The relay disables an account outright (401 USER_INACTIVE). Another key in
+	// the pool is the only immediate way forward.
+	"user_inactive", "user account is not active", "account is not active",
 }
 
 // cooldownFor parks a failing credential for a period that matches the fault.
@@ -690,12 +693,28 @@ func cooldownFor(reason string, base time.Duration) time.Duration {
 		// just let a sibling try first for a few seconds.
 		return 10 * time.Second
 	case strings.Contains(reason, "balance"), strings.Contains(reason, "quota"),
-		strings.Contains(reason, "billing"), strings.Contains(reason, "channel"):
+		strings.Contains(reason, "billing"), strings.Contains(reason, "channel"),
+		strings.Contains(reason, "inactive"):
 		// Balance and plan faults do not clear in a minute: park for a window
 		// instead of retrying a credential that is simply not funded.
 		return 30 * time.Minute
 	}
 	return base
+}
+
+// nonRetryableBodyHints are answers that must never be retried: the relay's loop
+// guard fires when the same request arrives twice in quick succession, and
+// retrying it only confirms the pattern it is looking for.
+var nonRetryableBodyHints = []string{"request_loop_detected", "loop detected"}
+
+func nonRetryableBody(body []byte) bool {
+	lower := strings.ToLower(string(body))
+	for _, hint := range nonRetryableBodyHints {
+		if strings.Contains(lower, hint) {
+			return true
+		}
+	}
+	return false
 }
 
 func retryableBody(body []byte) (string, bool) {
@@ -715,6 +734,27 @@ func peekBody(resp *http.Response, limit int64) []byte {
 	resp.Body.Close()
 	resp.Body = io.NopCloser(bytes.NewReader(buf))
 	return buf
+}
+
+// withRetryMarker adds a retry counter to the request metadata so a retry is not
+// byte-identical to the attempt it repeats. The conversation itself is untouched:
+// metadata is not part of the model prompt and does not affect the cache prefix.
+func withRetryMarker(payload []byte, attempt int) []byte {
+	var body map[string]any
+	if err := json.Unmarshal(payload, &body); err != nil || body == nil {
+		return payload
+	}
+	meta, _ := body["metadata"].(map[string]any)
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	meta["turnshield_retry"] = attempt
+	body["metadata"] = meta
+	out, err := json.Marshal(body)
+	if err != nil {
+		return payload
+	}
+	return out
 }
 
 // backoffFor returns the delay before attempt n+1: exponential, jittered so a
@@ -752,6 +792,12 @@ func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, 
 			break
 		}
 		attempt++
+		if attempt > 1 {
+			// A byte-identical repeat looks like a loop to the relay's guard. The
+			// marker lives in metadata, which is not part of the prompt prefix, so
+			// the prompt cache is untouched.
+			payload = withRetryMarker(payload, attempt)
+		}
 		resp, err := s.do(ctx, tenant, key, method, path, payload, stream, clientHeaders)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -769,8 +815,11 @@ func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, 
 		if transientStatus[resp.StatusCode] {
 			reason = "status_" + strconv.Itoa(resp.StatusCode)
 		} else if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-			if hint, ok := retryableBody(peekBody(resp, 64<<10)); ok {
-				reason = "body_" + hint
+			peeked := peekBody(resp, 64<<10)
+			if !nonRetryableBody(peeked) {
+				if hint, ok := retryableBody(peeked); ok {
+					reason = "body_" + hint
+				}
 			}
 		}
 		if reason == "" {

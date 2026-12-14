@@ -345,3 +345,40 @@ func TestUpstreamErrorParksBriefly(t *testing.T) {
 		t.Fatalf("upstream_error parked %v, want a short window", d)
 	}
 }
+
+// The relay's loop guard treats a byte-identical repeat as a loop. A retry must
+// therefore differ, and the difference must not touch the prompt prefix (which
+// would reset the cache): metadata is the right place.
+func TestRetryMarkerKeepsPromptAndChangesBody(t *testing.T) {
+	original := []byte(`{"model":"m","input":[{"type":"message","role":"user","content":"hi"}],"instructions":"sys"}`)
+	marked := withRetryMarker(original, 2)
+	var before, after map[string]any
+	_ = json.Unmarshal(original, &before)
+	if err := json.Unmarshal(marked, &after); err != nil {
+		t.Fatalf("marker produced invalid json: %v", err)
+	}
+	if string(marked) == string(original) {
+		t.Fatal("retry payload is byte identical, the loop guard will fire")
+	}
+	if after["instructions"] != before["instructions"] {
+		t.Fatal("instructions changed: cache prefix would reset")
+	}
+	a, b := before["input"].([]any), after["input"].([]any)
+	if len(a) != len(b) {
+		t.Fatal("input changed")
+	}
+	meta := after["metadata"].(map[string]any)
+	if meta["turnshield_retry"].(float64) != 2 {
+		t.Fatalf("marker = %v", meta)
+	}
+}
+
+func TestLoopDetectionIsNeverRetried(t *testing.T) {
+	body := []byte(`{"error":{"code":"request_loop_detected","message":"loop detected"}}`)
+	if !nonRetryableBody(body) {
+		t.Fatal("loop detection must stop retries")
+	}
+	if _, ok := retryableBody(body); ok {
+		t.Fatal("loop detection must not be classified retryable")
+	}
+}
