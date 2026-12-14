@@ -280,3 +280,19 @@ func TestFoldNeverRemovesTheCurrentTurn(t *testing.T) {
 		t.Fatal("fold must stay lossless")
 	}
 }
+
+func TestNormalizeLeavesForeignProtocolsAlone(t *testing.T) {
+	body := decode(t, `{"model":"claude-x","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`)
+	out, changed := Normalize(body, Responses)
+	if changed {
+		t.Fatal("a non-Responses body must not be rewritten")
+	}
+	if _, exists := out["store"]; exists {
+		t.Fatal("store must not be injected into a foreign protocol body")
+	}
+	// A Responses body still gets normalized.
+	resp := decode(t, `{"model":"m","store":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
+	if _, changed := Normalize(resp, Responses); !changed {
+		t.Fatal("Responses body should be normalized")
+	}
+}

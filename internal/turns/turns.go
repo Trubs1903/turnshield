@@ -474,7 +474,13 @@ func Fold(body map[string]any, proto Protocol, limit, keepTurns int) (Result, bo
 // into `instructions` (some gateways drop system/developer items from `input`).
 func Normalize(body map[string]any, proto Protocol) (map[string]any, bool) {
 	changed := false
+	// Only touch OpenAI Responses payloads. A foreign protocol (Anthropic
+	// /v1/messages, embeddings, vendor extensions) must be proxied untouched:
+	// injecting "store" into it could be rejected upstream.
 	if proto == Chat {
+		return body, false
+	}
+	if _, ok := body["input"].([]any); !ok {
 		return body, false
 	}
 	out := make(map[string]any, len(body))

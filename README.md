@@ -33,7 +33,8 @@ It is a **standalone HTTP service** (single static binary, zero runtime dependen
 17. [Limitations](#17-limitations)
 18. [Comparison with plugin-based guards](#18-comparison-with-plugin-based-guards)
 19. [Development](#19-development)
-20. [License](#20-license)
+20. [Client compatibility](#20-client-compatibility)
+21. [License](#21-license)
 
 ---
 
@@ -607,7 +608,42 @@ streaming pass-through, retry-on-limit, and losslessness through the full proxy.
 
 ---
 
-## 20. License
+## 20. Client compatibility
+
+TurnShield reads the wire shape from the path, not from the client name, so any
+client that speaks one of the supported protocols can use it.
+
+| Client / protocol | Path | Turn-cap protection | Notes |
+|---|---|---|---|
+| Codex CLI, Hermes, OpenCode, pi/omp, Cline, Kilo, Cursor (Responses API) | `/v1/responses` | **full** (count, lossless fold, cache, retry) | the main tested path |
+| Anything using OpenAI Chat Completions (many SDKs, DeepSeek harness if configured OpenAI-style, local UIs) | `/v1/chat/completions` | **full** | counts assistant blocks + each `tool_calls` entry |
+| Anthropic Messages (Claude Code, Claude SDKs) | `/v1/messages` | **none** — transparent proxy only | foreign bodies are never rewritten; no turn counting yet, so a provider cap would still bite |
+| Everything else (embeddings, models, vendor extensions) | any `/v1/*` | none (not applicable) | forwarded byte for byte |
+
+Practical rules:
+
+1. Point the client's base URL at TurnShield (`http://127.0.0.1:8788/v1`) and give
+   it the tenant key instead of the provider key.
+2. Give each client its own tenant so quotas, policy and metrics stay separate.
+3. Set that tenant's `user_agent` to the client you actually run (§14).
+4. Claude Code needs an Anthropic adapter before it gains the turn-cap protection;
+   until then it is plain pass-through and should not be used through a
+   turn-capped provider.
+
+Example: one TurnShield serving three clients.
+
+```json
+"tenants": [
+  {"name":"codex",   "keys":["${KEY_CODEX}"],   "upstream_key":"${PROV}",
+   "user_agent":"codex_cli_rs/0.170.0", "rpm":120, "max_in_flight":4},
+  {"name":"hermes",  "keys":["${KEY_HERMES}"],  "upstream_key":"${PROV}",
+   "user_agent":"hermes/0.19.0", "rpm":240, "max_in_flight":8, "hard":80, "target":45},
+  {"name":"opencode","keys":["${KEY_OPENCODE}"],"upstream_key":"${PROV}",
+   "user_agent":"opencode/2.4.4", "rpm":120, "hard":70, "target":35}
+]
+```
+
+## 21. License
 
 MIT. See `LICENSE`.
 

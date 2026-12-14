@@ -33,7 +33,8 @@ TurnShield 位于客户端与任意 OpenAI 兼容服务商之间（Responses API
 17. [限制](#17-限制)
 18. [与插件式方案的对比](#18-与插件式方案的对比)
 19. [开发](#19-开发)
-20. [许可证](#20-许可证)
+20. [客户端兼容性](#20-客户端兼容性)
+21. [许可证](#21-许可证)
 
 ---
 
@@ -589,7 +590,38 @@ deploy/                加固的 systemd 单元
 
 ---
 
-## 20. 许可证
+## 20. 客户端兼容性
+
+TurnShield 依据路径判断协议，而不是依据客户端名称，因此任何使用受支持协议的客户端都能接入。
+
+| 客户端 / 协议 | 路径 | 轮次上限保护 | 说明 |
+|---|---|---|---|
+| Codex CLI、Hermes、OpenCode、pi/omp、Cline、Kilo、Cursor（Responses API） | `/v1/responses` | **完整**（计数、无损折叠、缓存、重试） | 主要测试路径 |
+| 任何使用 OpenAI Chat Completions 的客户端（大量 SDK、以 OpenAI 风格配置的 DeepSeek harness、本地 UI） | `/v1/chat/completions` | **完整** | 统计 assistant 块 + 每个 `tool_calls` 条目 |
+| Anthropic Messages（Claude Code、Claude SDK） | `/v1/messages` | **无** —— 仅透明转发 | 外来协议请求体绝不被改写；目前没有轮次计数，遇到轮次上限仍会失败 |
+| 其他（embeddings、models、厂商扩展） | 任意 `/v1/*` | 不适用 | 逐字节原样转发 |
+
+实际使用规则：
+
+1. 把客户端的 base URL 指向 TurnShield（`http://127.0.0.1:8788/v1`），并使用租户 key 而不是服务商 key。
+2. 每个客户端使用独立租户，便于分离配额、策略与指标。
+3. 把该租户的 `user_agent` 设为**你实际运行**的客户端（见 §14）。
+4. Claude Code 需要 Anthropic 适配器才能获得轮次保护；在此之前它只是透传，不适合经过有轮次上限的服务商。
+
+示例：一个 TurnShield 同时服务三个客户端。
+
+```json
+"tenants": [
+  {"name":"codex",   "keys":["${KEY_CODEX}"],   "upstream_key":"${PROV}",
+   "user_agent":"codex_cli_rs/0.170.0", "rpm":120, "max_in_flight":4},
+  {"name":"hermes",  "keys":["${KEY_HERMES}"],  "upstream_key":"${PROV}",
+   "user_agent":"hermes/0.19.0", "rpm":240, "max_in_flight":8, "hard":80, "target":45},
+  {"name":"opencode","keys":["${KEY_OPENCODE}"],"upstream_key":"${PROV}",
+   "user_agent":"opencode/2.4.4", "rpm":120, "hard":70, "target":35}
+]
+```
+
+## 21. 许可证
 
 MIT，见 `LICENSE`。
 
