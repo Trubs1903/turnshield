@@ -579,6 +579,7 @@ ships no impersonating default.
 | Credentials | pool per tenant, failed key parked, failover inside one request | pools whole plans per installation |
 | Caps | model turns **and** user messages | model turns (plugin default) |
 | Cache | hit rate measured per tenant, warning before the provider pauses | not measured |
+| Claude Code | Anthropic Messages translated to Responses, streaming included | host-dependent |
 | Operations | metrics, dashboard, hot reload, systemd, Docker | host-specific |
 | Best fit | teams, shared gateways, production | single desktop install |
 
@@ -654,7 +655,50 @@ an optimisation. The shield therefore:
 
 ---
 
-## 22. Development
+## 22. Claude Code (Anthropic protocol)
+
+Claude Code speaks the Anthropic Messages API (`/v1/messages`); these relays only
+speak the Responses API. The shield translates in both directions, so Claude Code
+gets the same fold, caps, failover and metrics as every other client:
+
+```json
+"tenants": [{
+  "name": "claude-code",
+  "keys": ["shk_claude"],
+  "upstream_key": "${XINGCHI_KEY}",
+  "model": "gpt-6.3-astra"
+}]
+```
+
+Point Claude Code at it:
+
+```sh
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8788
+export ANTHROPIC_AUTH_TOKEN=shk_claude
+```
+
+What survives the translation:
+
+| Anthropic | Responses | Notes |
+|---|---|---|
+| `system` (string or blocks) | `instructions` | joined verbatim |
+| `messages[].content[].text` | `input_text` / `output_text` | empty blocks dropped |
+| `image` (base64 or URL) | `input_image` | data URL rebuilt |
+| `tool_use` | `function_call` | `call_id` preserved, so the next turn pairs up |
+| `tool_result` | `function_call_output` | text and block content flattened |
+| `tools[]` / `tool_choice` | `tools[]` / `tool_choice` | `any` → `required`, `tool` → named function |
+| `thinking.budget_tokens` | `reasoning.effort` | ≤2048 low, ≥8192 high, else medium |
+| `stream: true` | SSE rewritten | text deltas, `input_json_delta`, `tool_use` blocks |
+
+`stop_sequences` has no Responses equivalent and is dropped rather than sent as an
+unknown field. `POST /v1/messages/count_tokens` is answered locally: a probe that
+reaches the relay counts against the account and caches nothing, which is exactly
+what pushes an account toward the 55% cache pause.
+
+---
+
+## 23. Development
+
 
 
 ```bash
@@ -729,7 +773,7 @@ If a client still feels slow, the cause is upstream: time to first byte plus the
 length of the streamed answer. Check `prep_ms`/`upstream_ms`/`ttfb_ms` in the
 request log before tuning anything else.
 
-## 23. Client compatibility
+## 24. Client compatibility
 
 TurnShield reads the wire shape from the path, not from the client name, so any
 client that speaks one of the supported protocols can use it.
@@ -764,7 +808,7 @@ Example: one TurnShield serving three clients.
 ]
 ```
 
-## 24. License
+## 25. License
 
 MIT. See `LICENSE`.
 

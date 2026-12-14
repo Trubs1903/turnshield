@@ -40,10 +40,13 @@ type Policy struct {
 
 // Tenant is one API consumer of the shield.
 type Tenant struct {
-	Name         string            `json:"name"`
-	Keys         []string          `json:"keys"`          // client bearer tokens accepted for this tenant
-	UpstreamKey  string            `json:"upstream_key"`  // real provider key; supports ${ENV_VAR}
-	UserAgent    string            `json:"user_agent"`    // client identity sent upstream
+	Name        string   `json:"name"`
+	Keys        []string `json:"keys"`         // client bearer tokens accepted for this tenant
+	UpstreamKey string   `json:"upstream_key"` // real provider key; supports ${ENV_VAR}
+	UserAgent   string   `json:"user_agent"`   // client identity sent upstream
+	// Model, when set, replaces the model name in every translated request. Claude
+	// Code asks for claude-* models, which these relays do not serve.
+	Model        string            `json:"model"`
 	ExtraHeaders map[string]string `json:"extra_headers"` // optional extra upstream headers
 	RPM          int               `json:"rpm"`           // requests per minute, 0 = unlimited
 	MaxInFlight  int               `json:"max_in_flight"`

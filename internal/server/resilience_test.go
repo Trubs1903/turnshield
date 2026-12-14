@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -150,5 +151,134 @@ func TestLowCachePauseParksTheKey(t *testing.T) {
 	}
 	if _, ok := retryableBody([]byte(`{"code":"openai_low_cache_paused","type":"permission_error"}`)); !ok {
 		t.Fatal("openai_low_cache_paused must be recognised as a credential fault")
+	}
+}
+
+// Claude Code talks Anthropic, the relay talks Responses. The shield must
+// translate in both directions, keep the tenant model override, and still fold
+// with the same rules.
+func TestAnthropicMessagesAreTranslated(t *testing.T) {
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_7","model":"gpt-6.3-astra","status":"completed",
+			"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi there"}]}],
+			"usage":{"input_tokens":11,"output_tokens":3}}`))
+	}, 0, func(cfg *config.Config) {
+		cfg.Tenants[0].Model = "gpt-6.3-astra"
+	})
+
+	resp := rig.post(t, "/v1/messages", map[string]any{
+		"model": "claude-sonnet-4-5", "max_tokens": 1024, "system": "be brief",
+		"messages": []any{map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "text", "text": "hello"}}}},
+	}, "shk_test", false)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	msg := decodeJSON(t, raw)
+	if msg["type"] != "message" || msg["role"] != "assistant" {
+		t.Fatalf("client did not receive an anthropic message: %s", raw)
+	}
+	if msg["stop_reason"] != "end_turn" {
+		t.Fatalf("stop_reason = %v", msg["stop_reason"])
+	}
+	upstream, _ := rig.lastBody.Load().(map[string]any)
+	if upstream == nil {
+		t.Fatal("upstream saw nothing")
+	}
+	if _, ok := upstream["input"].([]any); !ok {
+		t.Fatalf("upstream body is not a Responses request: %v", upstream)
+	}
+	if upstream["model"] != "gpt-6.3-astra" {
+		t.Fatalf("tenant model override not applied: %v", upstream["model"])
+	}
+	if upstream["instructions"] != "be brief" {
+		t.Fatalf("system prompt lost: %v", upstream["instructions"])
+	}
+}
+
+// count_tokens must be answered locally: a probe that reaches the relay counts
+// against the account and caches nothing, which is exactly what pauses it.
+func TestAnthropicCountTokensStaysLocal(t *testing.T) {
+	var upstreamCalls atomic.Int64
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}, 0, nil)
+
+	resp := rig.post(t, "/v1/messages/count_tokens", map[string]any{
+		"model":    "claude-sonnet-4-5",
+		"messages": []any{map[string]any{"role": "user", "content": strings.Repeat("token ", 500)}},
+	}, "shk_test", false)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	body := decodeJSON(t, mustRead(t, resp))
+	if n, _ := body["input_tokens"].(float64); n <= 0 {
+		t.Fatalf("estimate = %v", body["input_tokens"])
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("count_tokens reached the provider %d times", upstreamCalls.Load())
+	}
+}
+
+func decodeJSON(t *testing.T, raw []byte) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("decode %s: %v", raw, err)
+	}
+	return m
+}
+
+func mustRead(t *testing.T, resp *http.Response) []byte {
+	t.Helper()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	return raw
+}
+
+// End to end: an Anthropic streaming client must receive Anthropic events even
+// though the relay answers with Responses events.
+func TestAnthropicStreamIsRewritten(t *testing.T) {
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		events := []string{
+			`event: response.created
+data: {"type":"response.created","response":{"id":"resp_9","model":"gpt-6.3-astra","usage":{"input_tokens":7}}}`,
+			`event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"ok"}`,
+			`event: response.output_item.added
+data: {"type":"response.output_item.added","item":{"type":"function_call","id":"fc_9","call_id":"toolu_9","name":"Bash"}}`,
+			`event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_9","delta":"{\"cmd\":\"ls\"}"}`,
+			`event: response.completed
+data: {"type":"response.completed","response":{"status":"completed","usage":{"output_tokens":4}}}`,
+			``,
+		}
+		_, _ = w.Write([]byte(strings.Join(events, "\n\n")))
+	}, 0, func(cfg *config.Config) { cfg.Tenants[0].Model = "gpt-6.3-astra" })
+
+	resp := rig.post(t, "/v1/messages", map[string]any{
+		"model": "claude-sonnet-4-5", "max_tokens": 512, "stream": true,
+		"messages": []any{map[string]any{"role": "user", "content": "run ls"}},
+	}, "shk_test", true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	out := string(mustRead(t, resp))
+	for _, want := range []string{
+		"event: message_start", "event: content_block_delta", `"text":"ok"`,
+		`"type":"tool_use"`, `"name":"Bash"`, `"type":"input_json_delta"`,
+		`"stop_reason":"tool_use"`, "event: message_stop",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
 	}
 }

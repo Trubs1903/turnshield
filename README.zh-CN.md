@@ -617,7 +617,34 @@ turnshield_cache_low_total{tenant}
 
 ---
 
-## 22. 开发
+## 22. Claude Code（Anthropic 协议）
+
+Claude Code 使用 Anthropic Messages API（`/v1/messages`），而这类中转站只提供 Responses API。
+本盾牌双向翻译，因此 Claude Code 同样享有折叠、上限、故障转移与指标：
+
+```sh
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8788
+export ANTHROPIC_AUTH_TOKEN=shk_claude
+```
+
+| Anthropic | Responses | 说明 |
+|---|---|---|
+| `system` | `instructions` | 原样拼接 |
+| `text` | `input_text` / `output_text` | 空块丢弃 |
+| `image` | `input_image` | 重建 data URL |
+| `tool_use` | `function_call` | 保留 `call_id`，下一轮能配对 |
+| `tool_result` | `function_call_output` | 文本与块内容展平 |
+| `tools` / `tool_choice` | `tools` / `tool_choice` | `any` → `required` |
+| `thinking.budget_tokens` | `reasoning.effort` | ≤2048 low，≥8192 high |
+
+`stop_sequences` 在 Responses 中没有对应字段，直接丢弃而不是发送未知字段。
+`POST /v1/messages/count_tokens` 由本地估算回答：一旦打到中转站，既计入账号又不产生缓存，
+正是把账号推向 55% 缓存暂停的原因。
+
+---
+
+## 23. 开发
+
 
 
 ```bash
@@ -681,7 +708,7 @@ Prometheus，带 `tenant` 与 `phase` 标签，便于对上游变慢直接告警
 
 如果客户端仍然觉得慢，原因在上游：首字节时间加上流式回答的时长。调参前先看请求日志里的 `prep_ms` / `upstream_ms` / `ttfb_ms`。
 
-## 23. 客户端兼容性
+## 24. 客户端兼容性
 
 TurnShield 依据路径判断协议，而不是依据客户端名称，因此任何使用受支持协议的客户端都能接入。
 
@@ -712,7 +739,7 @@ TurnShield 依据路径判断协议，而不是依据客户端名称，因此任
 ]
 ```
 
-## 24. 许可证
+## 25. 许可证
 
 MIT，见 `LICENSE`。
 

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/local/turnshield/internal/anthropic"
 	"github.com/local/turnshield/internal/config"
 	"github.com/local/turnshield/internal/turns"
 	"github.com/local/turnshield/internal/usage"
@@ -123,6 +124,37 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	body, err := decodeObject(raw)
 	if err != nil {
 		status = s.forwardRaw(w, r, tenant, proto, raw, &retried)
+		return
+	}
+
+	// Claude Code speaks the Anthropic Messages API; these relays only speak
+	// Responses. Translating first means the same fold, the same caps and the same
+	// metrics apply to it as to every other client.
+	anthropicIn := isAnthropicPath(r.URL.Path)
+	if anthropicIn {
+		if converted, cerr := anthropicInRequest(body, tenant); cerr == nil {
+			body = converted
+			proto = turns.Responses
+		} else {
+			s.metrics.Counter("turnshield_translate_errors_total", map[string]string{"tenant": tenant.Name, "direction": "request"}).Add(1)
+			s.log.Warn("anthropic request could not be translated; forwarding untouched",
+				"rid", r.Header.Get("X-Request-Id"), "tenant", tenant.Name, "error", cerr)
+			anthropicIn = false
+		}
+	}
+
+	// Claude Code asks how many tokens a request will cost before sending it.
+	// Answering locally keeps that probe off the provider, which matters because
+	// these relays pause accounts for low prompt-cache hits: a probe that reaches
+	// the upstream counts against the account and caches nothing.
+	if anthropicIn && strings.HasSuffix(r.URL.Path, "/count_tokens") {
+		est := turns.Analyze(body, turns.Responses).EstimateTokens()
+		if est < 1 {
+			est = 1
+		}
+		status = http.StatusOK
+		w.Header().Set("X-TurnShield-Estimated", "1")
+		writeJSON(w, status, map[string]any{"input_tokens": est})
 		return
 	}
 
@@ -268,12 +300,78 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		// ttfb is measured from the client's request, not from the upstream headers,
 		// so it reflects what the client actually waits for.
+		if anthropicIn {
+			// The client asked for Anthropic events, the upstream sends Responses
+			// events: rewrite them on the fly and still capture the upstream bytes
+			// for usage accounting.
+			tr := anthropic.NewStreamTranslator(w, &capture, flushFunc(w), translatedModel(tenant, resp))
+			if terr := tr.Run(resp.Body); terr != nil && r.Context().Err() == nil {
+				s.log.Warn("anthropic stream translation ended early", "rid", reqID, "tenant", tenant.Name, "error", terr)
+			}
+			ttfbMs = time.Since(started).Milliseconds()
+			recordUsage(s, tenant, tstats, capture.Bytes(), true, &before, &after, r)
+			return
+		}
 		flushCopy(w, resp.Body, &capture, started, &ttfbMs, idle, time.Duration(s.cfg().StreamIdleTimeoutSeconds)*time.Second)
 		recordUsage(s, tenant, tstats, capture.Bytes(), true, &before, &after, r)
 		return
 	}
+	if anthropicIn {
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+		if readErr != nil {
+			return
+		}
+		_, _ = capture.Write(raw)
+		out, terr := anthropic.FromResponses(raw, translatedModel(tenant, resp))
+		if terr != nil {
+			s.metrics.Counter("turnshield_translate_errors_total", map[string]string{"tenant": tenant.Name, "direction": "response"}).Add(1)
+			_, _ = w.Write(raw)
+		} else {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(out)
+		}
+		recordUsage(s, tenant, tstats, capture.Bytes(), false, &before, &after, r)
+		return
+	}
 	_, _ = io.Copy(io.MultiWriter(w, &capture), resp.Body)
 	recordUsage(s, tenant, tstats, capture.Bytes(), false, &before, &after, r)
+}
+
+// isAnthropicPath reports whether the request came in on the Anthropic wire
+// format. Claude Code uses /v1/messages and /v1/messages/count_tokens.
+func isAnthropicPath(path string) bool {
+	return strings.Contains(path, "/messages") && !strings.Contains(path, "chat/completions")
+}
+
+// anthropicInRequest converts an Anthropic Messages body into a Responses body.
+func anthropicInRequest(body map[string]any, tenant *config.Tenant) (map[string]any, error) {
+	converted, err := anthropic.ToResponses(body)
+	if err != nil {
+		return nil, err
+	}
+	if tenant.Model != "" {
+		converted["model"] = tenant.Model
+	}
+	return converted, nil
+}
+
+// translatedModel picks the model name reported back to the Anthropic client. It
+// keeps the name the client asked for, so Claude Code does not warn about an
+// unexpected model, and falls back to the tenant override.
+func translatedModel(tenant *config.Tenant, resp *http.Response) string {
+	if tenant.Model != "" {
+		return tenant.Model
+	}
+	return ""
+}
+
+// flushFunc returns a flusher for streaming writers, or nil when unsupported.
+func flushFunc(w http.ResponseWriter) func() {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		return nil
+	}
+	return flusher.Flush
 }
 
 // recordUsage extracts prompt-cache accounting from a response and publishes it.
