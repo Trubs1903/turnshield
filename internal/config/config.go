@@ -23,6 +23,10 @@ type Policy struct {
 	KeepTurns      int   `json:"keep_turns"`       // recent turns kept verbatim after a fold
 	RetryOnLimit   *bool `json:"retry_on_limit"`   // fold deeper and retry once when upstream refuses
 	MaxInputTokens int   `json:"max_input_tokens"` // 0 disables the token budget mode
+	// ContextLength is advertised to clients in /v1/models. Providers here do not
+	// publish one, so clients invent a default (Hermes assumed 256k while its own
+	// config said 1.05M, which made the compressor warn on every long turn).
+	ContextLength int `json:"context_length"`
 	// CacheKey selects prompt_cache_key handling: "preserve" (default) keeps what
 	// the client sent; "derive" adds a stable key when the client sends none.
 	CacheKey string `json:"cache_key"`

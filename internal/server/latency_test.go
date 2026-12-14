@@ -85,3 +85,36 @@ func TestStatsExposeLatencyPercentiles(t *testing.T) {
 		t.Fatal("negative latency is impossible")
 	}
 }
+
+func TestModelsAdvertiseContextLength(t *testing.T) {
+	upstream := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"gpt-6.3-astra","owned_by":"openai"}]}`))
+	}
+	rig := newRigWith(t, upstream, 0, func(c *config.Config) {
+		c.Tenants[0].ContextLength = 262144
+		c.ProbeCacheSeconds = 0
+	})
+	req, _ := http.NewRequest(http.MethodGet, rig.shield.URL+"/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer shk_test")
+	resp, err := rig.shield.Client().Do(req)
+	if err != nil {
+		t.Fatalf("models: %v", err)
+	}
+	defer resp.Body.Close()
+	var doc struct {
+		Data []struct {
+			ID            string `json:"id"`
+			ContextLength int    `json:"context_length"`
+			ContextWindow int    `json:"context_window"`
+			MaxContext    int    `json:"max_context_length"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(doc.Data) != 1 || doc.Data[0].ContextLength != 262144 ||
+		doc.Data[0].ContextWindow != 262144 || doc.Data[0].MaxContext != 262144 {
+		t.Fatalf("context length not advertised: %+v", doc.Data)
+	}
+}

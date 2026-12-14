@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strconv"
@@ -333,6 +334,9 @@ func (s *Server) serveProbe(w http.ResponseWriter, r *http.Request, tenant *conf
 	defer resp.Body.Close()
 
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if readErr == nil && r.URL.Path == "/v1/models" && tenant.ContextLength > 0 {
+		body = advertiseContextLength(body, tenant.ContextLength)
+	}
 	if readErr != nil {
 		writeError(w, http.StatusBadGateway, "upstream_read_failed", readErr.Error())
 		return http.StatusBadGateway
@@ -356,6 +360,33 @@ func (s *Server) serveProbe(w http.ResponseWriter, r *http.Request, tenant *conf
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(body)
 	return resp.StatusCode
+}
+
+// advertiseContextLength adds a context length to a model list the provider leaves
+// bare, so every client sizes its own context and compressor from one number.
+func advertiseContextLength(body []byte, ctx int) []byte {
+	var doc map[string]any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return body
+	}
+	models, ok := doc["data"].([]any)
+	if !ok {
+		return body
+	}
+	for _, raw := range models {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		m["context_length"] = ctx
+		m["context_window"] = ctx
+		m["max_context_length"] = ctx
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return body
+	}
+	return out
 }
 
 // forwardRaw proxies a body the shield does not understand.
