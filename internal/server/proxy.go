@@ -216,7 +216,19 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	var capture captureBuffer
 	firstByte := time.Now()
 	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		flushCopy(w, resp.Body, &capture, firstByte, &ttfbMs)
+		// Watchdog: a provider that goes completely silent mid-stream would hold the
+		// client for minutes. Abort the stream instead so the client can retry.
+		var idle *time.Timer
+		if secs := s.cfg().StreamIdleTimeoutSeconds; secs > 0 {
+			idle = time.AfterFunc(time.Duration(secs)*time.Second, func() {
+				s.metrics.Counter("turnshield_stream_idle_aborts_total", map[string]string{"tenant": tenant.Name}).Add(1)
+				s.log.Warn("upstream stream went idle; aborting so the client can retry",
+					"rid", r.Header.Get("X-Request-Id"), "tenant", tenant.Name, "idle_seconds", secs)
+				_ = resp.Body.Close()
+			})
+			defer idle.Stop()
+		}
+		flushCopy(w, resp.Body, &capture, firstByte, &ttfbMs, idle, time.Duration(s.cfg().StreamIdleTimeoutSeconds)*time.Second)
 		recordUsage(s, tenant, tstats, capture.Bytes(), true, &before, &after, r)
 		return
 	}
@@ -345,7 +357,7 @@ func (s *Server) forwardRaw(w http.ResponseWriter, r *http.Request, tenant *conf
 	copyUpstreamHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		flushCopy(w, resp.Body, nil, time.Now(), nil)
+		flushCopy(w, resp.Body, nil, time.Now(), nil, nil, 0)
 		return resp.StatusCode
 	}
 	_, _ = io.Copy(w, resp.Body)
@@ -381,7 +393,7 @@ func wantsStream(r *http.Request) bool {
 }
 
 // flushCopy streams without buffering so SSE tokens reach the client immediately.
-func flushCopy(w http.ResponseWriter, body io.Reader, tee io.Writer, started time.Time, ttfb *int64) {
+func flushCopy(w http.ResponseWriter, body io.Reader, tee io.Writer, started time.Time, ttfb *int64, idle *time.Timer, idleEvery time.Duration) {
 	flusher, _ := w.(http.Flusher)
 	buf := make([]byte, 32<<10)
 	for {
@@ -389,6 +401,9 @@ func flushCopy(w http.ResponseWriter, body io.Reader, tee io.Writer, started tim
 		if n > 0 {
 			if ttfb != nil && *ttfb == 0 {
 				*ttfb = time.Since(started).Milliseconds()
+			}
+			if idle != nil && idleEvery > 0 {
+				idle.Reset(idleEvery)
 			}
 			if tee != nil {
 				_, _ = tee.Write(buf[:n])

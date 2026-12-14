@@ -52,21 +52,25 @@ type File struct {
 	ProbeCacheSeconds int `json:"probe_cache_seconds"`
 	// FirstByteTimeoutSeconds bounds how long the shield waits for upstream
 	// response headers; a hung request is retried instead of blocking for minutes.
-	FirstByteTimeoutSeconds int      `json:"first_byte_timeout_seconds"`
-	Defaults                Policy   `json:"defaults"`
-	Tenants                 []Tenant `json:"tenants"`
+	FirstByteTimeoutSeconds int `json:"first_byte_timeout_seconds"`
+	// StreamIdleTimeoutSeconds aborts a streamed response that stops sending bytes
+	// for this long, so a stalled provider cannot hold a client for minutes.
+	StreamIdleTimeoutSeconds int      `json:"stream_idle_timeout_seconds"`
+	Defaults                 Policy   `json:"defaults"`
+	Tenants                  []Tenant `json:"tenants"`
 }
 
 // Config is the validated runtime configuration.
 type Config struct {
-	Listen                  string
-	Upstream                string
-	UpstreamTimeout         time.Duration
-	AdminToken              string
-	ProbeCacheSeconds       int
-	FirstByteTimeoutSeconds int
-	Defaults                Policy
-	Tenants                 []Tenant
+	Listen                   string
+	Upstream                 string
+	UpstreamTimeout          time.Duration
+	AdminToken               string
+	ProbeCacheSeconds        int
+	FirstByteTimeoutSeconds  int
+	StreamIdleTimeoutSeconds int
+	Defaults                 Policy
+	Tenants                  []Tenant
 }
 
 var envRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
@@ -137,12 +141,13 @@ func Load(path string) (*Config, error) {
 	}
 
 	cfg := &Config{
-		Listen:                  file.Listen,
-		Upstream:                strings.TrimRight(expand(file.Upstream), "/"),
-		AdminToken:              expand(file.AdminToken),
-		ProbeCacheSeconds:       file.ProbeCacheSeconds,
-		FirstByteTimeoutSeconds: file.FirstByteTimeoutSeconds,
-		Defaults:                file.Defaults,
+		Listen:                   file.Listen,
+		Upstream:                 strings.TrimRight(expand(file.Upstream), "/"),
+		AdminToken:               expand(file.AdminToken),
+		ProbeCacheSeconds:        file.ProbeCacheSeconds,
+		FirstByteTimeoutSeconds:  file.FirstByteTimeoutSeconds,
+		StreamIdleTimeoutSeconds: file.StreamIdleTimeoutSeconds,
+		Defaults:                 file.Defaults,
 	}
 	if cfg.Listen == "" {
 		// Loopback by default: /metrics and the dashboard must never be exposed

@@ -281,6 +281,7 @@ curl -s localhost:8788/metrics | head
 | `admin_token` | string | 空 | 启用 `/admin/*`；为空则关闭管理 API |
 | `probe_cache_seconds` | int | `30` | 缓存幂等 GET 探测（`models`、`props`），避免 agent 每轮都多一次上游往返；`0` 关闭 |
 | `first_byte_timeout_seconds` | int | `45` | 等待上游响应头的最长秒数，超时即中止并重试一次；把挂起的上游调用变成快速失败，而不是数分钟等待 |
+| `stream_idle_timeout_seconds` | int | `0`（关闭） | 流式回答在该秒数内没有任何字节时中止；建议设为 `90`，避免上游卡住的流式响应长时间占用客户端 |
 | `defaults` | object | — | 租户继承的策略 |
 | `tenants[]` | array | —（必填） | 至少一个租户 |
 

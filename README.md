@@ -281,6 +281,7 @@ curl -s localhost:8788/metrics | head
 | `admin_token` | string | empty | enables `/admin/*`; empty disables the admin API |
 | `probe_cache_seconds` | int | `30` | caches idempotent GET probes (`models`, `props`) so an agent does not pay an upstream round trip every turn; `0` disables |
 | `first_byte_timeout_seconds` | int | `45` | how long to wait for upstream response headers before aborting and retrying once; turns a hung provider call into a fast failure instead of a multi-minute stall |
+| `stream_idle_timeout_seconds` | int | `0` (off) | aborts a streamed answer that stops sending bytes for this long; set it (e.g. `90`) so a stalled provider stream does not hold a client for minutes |
 | `defaults` | object | — | policy inherited by tenants |
 | `tenants[]` | array | — (required) | at least one tenant |
 
