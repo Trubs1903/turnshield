@@ -24,6 +24,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	var prepMs, upstreamMs, ttfbMs int64
 	reqID := r.Header.Get("X-Request-Id")
+	clientFamily, clientVersion := "", ""
 	s.trackStart(reqID, "anonymous", r.URL.Path)
 	s.inflight.Add(1)
 	defer func() { s.inflight.Add(-1); s.trackEnd(reqID) }()
@@ -57,6 +58,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			"rid", r.Header.Get("X-Request-Id"),
 			"user_agent", r.Header.Get("User-Agent"),
 			"tenant", tenantName(tenant), "path", r.URL.Path, "protocol", proto.String(),
+			"client", clientFamily, "client_version", clientVersion,
 			"status", status, "turns_before", before, "turns_after", after,
 			"folded_turns", folded, "retried", retried,
 			"transcript_chars", transcriptChars, "lossless", lossless, "cache_key_set", cacheKeySet,
@@ -79,6 +81,14 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.trackTenant(reqID, tenant.Name)
+	clientFamily, clientVersion = detectClient(r.Header.Get("User-Agent"),
+		r.Header.Get("Originator"), r.URL.Path, false)
+	if clientFamily != "" {
+		s.tenantStatsFor(tenant.Name).clients.add(clientFamily)
+		s.metrics.Counter("turnshield_client_requests_total", map[string]string{
+			"tenant": tenant.Name, "client": clientFamily,
+		}).Add(1)
+	}
 	tstats := s.tenantStatsFor(tenant.Name)
 	tstats.Requests.Add(1)
 	release, ok := s.limiterFor(tenant.Name).acquire()

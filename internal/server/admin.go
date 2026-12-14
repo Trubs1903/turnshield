@@ -37,22 +37,23 @@ func (s *Server) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg := s.cfg()
 	type tenantView struct {
-		Name            string  `json:"name"`
-		Cap             int     `json:"cap"`
-		Hard            int     `json:"hard"`
-		Target          int     `json:"target"`
-		KeepTurns       int     `json:"keep_turns"`
-		RPM             int     `json:"rpm"`
-		Requests        int64   `json:"requests"`
-		Folds           int64   `json:"folds"`
-		FoldedTurns     int64   `json:"folded_turns"`
-		Retries         int64   `json:"retries"`
-		Errors          int64   `json:"errors"`
-		TranscriptChars int64   `json:"transcript_chars"`
-		PromptTokens    int64   `json:"prompt_tokens"`
-		CachedTokens    int64   `json:"cached_tokens"`
-		OutputTokens    int64   `json:"output_tokens"`
-		CacheHitRatio   float64 `json:"cache_hit_ratio"`
+		Name            string           `json:"name"`
+		Cap             int              `json:"cap"`
+		Hard            int              `json:"hard"`
+		Target          int              `json:"target"`
+		KeepTurns       int              `json:"keep_turns"`
+		RPM             int              `json:"rpm"`
+		Requests        int64            `json:"requests"`
+		Folds           int64            `json:"folds"`
+		FoldedTurns     int64            `json:"folded_turns"`
+		Retries         int64            `json:"retries"`
+		Errors          int64            `json:"errors"`
+		TranscriptChars int64            `json:"transcript_chars"`
+		PromptTokens    int64            `json:"prompt_tokens"`
+		CachedTokens    int64            `json:"cached_tokens"`
+		OutputTokens    int64            `json:"output_tokens"`
+		CacheHitRatio   float64          `json:"cache_hit_ratio"`
+		Clients         map[string]int64 `json:"clients"`
 		Latency         struct {
 			Prep     LatencySummary `json:"prep"`
 			Upstream LatencySummary `json:"upstream"`
@@ -77,6 +78,7 @@ func (s *Server) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 		out[len(out)-1].Latency.Upstream = st.upstream.Summary()
 		out[len(out)-1].Latency.TTFB = st.ttfb.Summary()
 		out[len(out)-1].Latency.Total = st.total.Summary()
+		out[len(out)-1].Clients = st.clients.snapshot()
 	}
 	for _, t := range cfg.Tenants {
 		st := s.tenantStatsFor(t.Name)

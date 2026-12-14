@@ -73,6 +73,7 @@ type tenantStats struct {
 	upstream *latencyWindow
 	ttfb     *latencyWindow
 	total    *latencyWindow
+	clients  clientCounts
 }
 
 func newTenantStats() *tenantStats {
