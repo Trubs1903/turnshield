@@ -92,6 +92,7 @@ func (s *Server) handleAdminUI(w http.ResponseWriter, r *http.Request) {
 const dashboardHTML = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TurnShield</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0e14'/%3E%3Cpath d='M16 4 L26 7.5 V15.5 C26 21.5 21.7 25.8 16 28 C10.3 25.8 6 21.5 6 15.5 V7.5 Z' fill='none' stroke='%2338bdf8' stroke-width='2' stroke-linejoin='round'/%3E%3Cpath d='M11.5 16 A4.8 4.8 0 1 1 16 20.8' fill='none' stroke='%235eead4' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
 <style>
  :root{color-scheme:dark}
  body{margin:0;font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#0b0e14;color:#e6e9ef}

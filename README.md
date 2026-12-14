@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="TurnShield" width="460">
+</p>
+
 # TurnShield
 
 **A lossless, multi-tenant OpenAI-compatible gateway shield that keeps every request under a provider's per-request turn cap — without summarising, truncating or dropping a single byte of context.**
@@ -566,6 +570,21 @@ streaming pass-through, retry-on-limit, and losslessness through the full proxy.
 MIT. See `LICENSE`.
 
 ---
+
+## Brand assets
+
+| File | Use |
+|---|---|
+| `assets/mark.svg` | icon only, 128×128 — app icon, avatar, favicon source |
+| `assets/logo.svg` | horizontal lockup with the wordmark |
+| `assets/favicon.svg` | 32×32 favicon |
+| `assets/icon.jpg` | 1024px raster icon for stores, social profiles, marketplaces |
+| `assets/banner.jpg` | 16:9 banner for GitHub social preview, blog headers, listings |
+
+Colours: shield gradient `#5eead4 → #38bdf8 → #818cf8` on a `#0b0e14` tile,
+wordmark `#f1f5f9`, subtitle `#7c8aa3`. The mark is a shield outline containing a
+single looping turn arrow: a shield for the guard, the loop for the turn budget,
+the arrow for "continue the work, nothing lost".
 
 ## Buy me a coffee
 

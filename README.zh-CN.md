@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="TurnShield" width="460">
+</p>
+
 # TurnShield
 
 **一个无损、多租户的 OpenAI 兼容网关保护层：在不摘要、不截断、不丢弃任何上下文的前提下，让每个请求都低于服务商的「单请求模型轮次上限」。**
@@ -557,6 +561,20 @@ deploy/                加固的 systemd 单元
 MIT，见 `LICENSE`。
 
 ---
+
+## 品牌素材
+
+| 文件 | 用途 |
+|---|---|
+| `assets/mark.svg` | 纯图标，128×128 —— 应用图标、头像、favicon 源文件 |
+| `assets/logo.svg` | 含字标的横向组合 |
+| `assets/favicon.svg` | 32×32 favicon |
+| `assets/icon.jpg` | 1024px 位图图标，用于商店、社交头像、市场页面 |
+| `assets/banner.jpg` | 16:9 横幅，用于 GitHub 社交预览、博客头图、列表页 |
+
+配色：盾形渐变 `#5eead4 → #38bdf8 → #818cf8`，底色 `#0b0e14`，字标 `#f1f5f9`，
+副标题 `#7c8aa3`。图形含义：盾=守护，环形箭头=轮次预算，箭头方向=「继续工作，
+不丢内容」。
 
 ## 请我喝一杯咖啡
 

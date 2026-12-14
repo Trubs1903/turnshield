@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="TurnShield mark">
+  <defs>
+    <linearGradient id="g" x1="18" y1="14" x2="110" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset="0.55" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0f1622"/>
+      <stop offset="1" stop-color="#0b0e14"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="128" height="128" rx="28" fill="url(#bg)"/>
+  <rect x="0.75" y="0.75" width="126.5" height="126.5" rx="27.5" fill="none" stroke="#1d2330" stroke-width="1.5"/>
+
+  <!-- shield -->
+  <path d="M64 16 L104 30 V62 C104 86 87 103 64 112 C41 103 24 86 24 62 V30 Z"
+        fill="none" stroke="url(#g)" stroke-width="6.5" stroke-linejoin="round"/>
+
+  <!-- turn arrow inside the shield -->
+  <path d="M45 66 A19 19 0 1 1 64 85" fill="none" stroke="url(#g)" stroke-width="6.5"
+        stroke-linecap="round"/>
+  <path d="M64 85 L55.5 84.5 M64 85 L67.5 77" fill="none" stroke="url(#g)" stroke-width="6.5"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
