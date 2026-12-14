@@ -665,6 +665,12 @@ var retryableBodyHints = []string{
 	// Another credential in the pool is the only way around it, and the paused
 	// one must stay parked long enough for the window to pass.
 	"openai_low_cache_paused", "low_cache",
+	// A credential can be valid yet unusable: no balance, exhausted quota, or a
+	// group without a plan. Another key in the pool is the documented way out, and
+	// returning it to the client would look like the request was wrong.
+	"insufficient dedicated balance", "insufficient balance", "billing_error",
+	"insufficient_quota", "insufficient quota", "exceeded your current quota",
+	"no available channel", "channel not available",
 }
 
 // cooldownFor parks a failing credential for a period that matches the fault.
@@ -676,6 +682,11 @@ func cooldownFor(reason string, base time.Duration) time.Duration {
 		return 15 * time.Minute
 	case strings.Contains(reason, "status_429"):
 		return 2 * time.Minute
+	case strings.Contains(reason, "balance"), strings.Contains(reason, "quota"),
+		strings.Contains(reason, "billing"), strings.Contains(reason, "channel"):
+		// Balance and plan faults do not clear in a minute: park for a window
+		// instead of retrying a credential that is simply not funded.
+		return 30 * time.Minute
 	}
 	return base
 }

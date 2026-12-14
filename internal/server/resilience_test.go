@@ -282,3 +282,57 @@ data: {"type":"response.completed","response":{"status":"completed","usage":{"ou
 		}
 	}
 }
+
+// A key can be valid but unusable: 403 "insufficient dedicated balance for this
+// group". That is a credential fault, not a client error, so it must fail over.
+func TestBalanceFaultsFailOver(t *testing.T) {
+	if _, ok := retryableBody([]byte(`{"message":"insufficient dedicated balance for this group","type":"billing_error"}`)); !ok {
+		t.Fatal("balance fault must be treated as a credential fault")
+	}
+	if d := cooldownFor("body_insufficient dedicated balance", time.Minute); d < 20*time.Minute {
+		t.Fatalf("balance fault parked %v, want a long window", d)
+	}
+
+	var primary, backup atomic.Int64
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer broke-key" {
+			primary.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"insufficient dedicated balance for this group","type":"billing_error"}`))
+			return
+		}
+		backup.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","object":"response","output":[]}`))
+	}, 0, func(cfg *config.Config) {
+		cfg.Tenants[0].UpstreamKeys = []string{"broke-key", "funded-key"}
+		cfg.Tenants[0].UpstreamKey = "broke-key"
+		cfg.Tenants[0].TransientBackoffMillis = 1
+		cfg.Tenants[0].TransientRetryMax = 2
+	})
+	resp := rig.post(t, "/v1/responses", map[string]any{"model": "m", "input": []any{
+		map[string]any{"type": "message", "role": "user", "content": "hi"}}}, "shk_test", false)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 from the funded key", resp.StatusCode)
+	}
+	if primary.Load() != 1 || backup.Load() != 1 {
+		t.Fatalf("primary=%d backup=%d", primary.Load(), backup.Load())
+	}
+}
+
+// Two tenants that share a credential share its health: parking it in one must
+// park it everywhere. Before this, the same fingerprint showed "parked" in one
+// tenant and "healthy" in another while both called the same account.
+func TestKeyHealthIsSharedAcrossTenants(t *testing.T) {
+	book := newHealthBook()
+	a := newKeyPool([]string{"same-key"}).withHealth(book)
+	b := newKeyPool([]string{"same-key"}).withHealth(book)
+	a.fail("same-key", "status_502", time.Minute, time.Now())
+	if healthy := b.snapshot(time.Now())[0].Healthy; healthy {
+		t.Fatal("second tenant still considers the parked key healthy")
+	}
+	b.ok("same-key", time.Now())
+	if healthy := a.snapshot(time.Now())[0].Healthy; !healthy {
+		t.Fatal("recovering the key in one tenant must clear it for both")
+	}
+}

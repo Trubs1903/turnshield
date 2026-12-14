@@ -589,6 +589,9 @@ docker run -d --name turnshield -p 8788:8788 \
 | `status_429` | 2 分钟 |
 | HTTP 400 携带 `billing_service_error`、`upstream_error`、`temporarily unavailable`、`overloaded` | `key_cooldown_seconds` |
 | `openai_low_cache_paused`（缓存质量暂停） | 15 分钟 |
+| `insufficient dedicated balance`、`billing_error`、配额或套餐故障 | 30 分钟 |
+
+凭证健康按**凭证**而非租户记录：多个租户共用同一把密钥时状态一致，一个租户发现的故障不会被另一个忽略。
 
 被停车的键只是被跳过，不会被删除，窗口结束后自动回到轮换。重试采用指数退避加抖动，
 次数由 `transient_retry_max` 限制。所有决策都有指标：

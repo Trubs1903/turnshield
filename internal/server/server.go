@@ -52,6 +52,7 @@ type Server struct {
 	poolsMu     sync.Mutex
 	pools       map[string]*keyPool
 	cacheWarned map[string]time.Time
+	health      *healthBook
 	inflight    atomic.Int64
 	started     time.Time
 	probeMu     sync.Mutex
@@ -207,6 +208,7 @@ func New(cfg *config.Config, logger *slog.Logger) *Server {
 		limiters: map[string]*limiter{},
 		stats:    map[string]*tenantStats{},
 		pools:    map[string]*keyPool{},
+		health:   newHealthBook(),
 		probes:   map[string]probeEntry{},
 		started:  time.Now(),
 	}

@@ -623,6 +623,11 @@ window on:
 | `status_429` | 2 minutes |
 | HTTP 400 carrying `billing_service_error`, `upstream_error`, `temporarily unavailable`, `overloaded` | `key_cooldown_seconds` |
 | `openai_low_cache_paused` (cache-quality pause) | 15 minutes |
+| `insufficient dedicated balance`, `billing_error`, quota or plan faults | 30 minutes |
+
+Credential health is tracked per **credential**, not per tenant: two tenants that
+share a key always agree about it, so a fault seen by one is never ignored by the
+other.
 
 A parked key is skipped, not deleted: it returns to the rotation when the window
 ends. Requests are retried with exponential backoff and jitter, bounded by

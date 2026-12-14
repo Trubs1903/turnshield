@@ -18,6 +18,32 @@ type keyState struct {
 	lastUsed  time.Time
 }
 
+// healthBook tracks credential health for the whole process, keyed by the
+// credential itself. Health must not be per tenant: the same provider key used by
+// two tenants is the same account, so parking it in one pool while the other
+// keeps calling it produced exactly the split the logs showed (one tenant
+// "parked 1 minute", the other "healthy" for the same fingerprint).
+type healthBook struct {
+	mu    sync.Mutex
+	state map[string]*keyState
+}
+
+func newHealthBook() *healthBook { return &healthBook{state: map[string]*keyState{}} }
+
+func (b *healthBook) get(key string) *keyState {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state == nil {
+		b.state = map[string]*keyState{}
+	}
+	st, ok := b.state[key]
+	if !ok {
+		st = &keyState{}
+		b.state[key] = st
+	}
+	return st
+}
+
 // keyPool rotates a tenant's upstream credentials and parks the ones that the
 // provider rejected. Magpie pools whole plans for a single user; this pools the
 // credentials of one tenant, which is what a shared service needs: a billing or
@@ -25,14 +51,20 @@ type keyState struct {
 type keyPool struct {
 	mu     sync.Mutex
 	keys   []string
-	state  map[string]*keyState
+	health *healthBook
 	cursor int
 }
 
 func newKeyPool(keys []string) *keyPool {
-	p := &keyPool{keys: append([]string(nil), keys...), state: map[string]*keyState{}}
-	for _, k := range p.keys {
-		p.state[k] = &keyState{}
+	p := &keyPool{keys: append([]string(nil), keys...), health: newHealthBook()}
+	return p
+}
+
+// withHealth binds the pool to the process-wide health book so two tenants that
+// share a credential always agree about its state.
+func (p *keyPool) withHealth(h *healthBook) *keyPool {
+	if h != nil {
+		p.health = h
 	}
 	return p
 }
@@ -60,7 +92,7 @@ func (p *keyPool) order(now time.Time) []string {
 	parked := make([]string, 0, len(p.keys))
 	for i := 0; i < len(p.keys); i++ {
 		key := p.keys[(start+i)%len(p.keys)]
-		st := p.state[key]
+		st := p.health.get(key)
 		if st != nil && !st.deadUntil.IsZero() && now.Before(st.deadUntil) {
 			parked = append(parked, key)
 			continue
@@ -72,12 +104,9 @@ func (p *keyPool) order(now time.Time) []string {
 
 // ok clears a key's parked state after a usable reply.
 func (p *keyPool) ok(key string, now time.Time) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	st := p.state[key]
-	if st == nil {
-		return
-	}
+	st := p.health.get(key)
+	p.health.mu.Lock()
+	defer p.health.mu.Unlock()
 	st.ok++
 	st.fails = 0
 	st.reason = ""
@@ -87,12 +116,9 @@ func (p *keyPool) ok(key string, now time.Time) {
 
 // fail parks a key for the cooldown window. The reason is diagnostic only.
 func (p *keyPool) fail(key, reason string, cooldown time.Duration, now time.Time) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	st := p.state[key]
-	if st == nil {
-		return
-	}
+	st := p.health.get(key)
+	p.health.mu.Lock()
+	defer p.health.mu.Unlock()
 	st.fails++
 	st.reason = reason
 	st.lastUsed = now
@@ -116,7 +142,7 @@ func (p *keyPool) snapshot(now time.Time) []keyHealth {
 	defer p.mu.Unlock()
 	out := make([]keyHealth, 0, len(p.keys))
 	for _, k := range p.keys {
-		st := p.state[k]
+		st := p.health.get(k)
 		h := keyHealth{Fingerprint: fingerprint(k), Healthy: true}
 		if st != nil {
 			h.Fails, h.OK = st.fails, st.ok
@@ -149,7 +175,7 @@ func (s *Server) poolFor(tenant *config.Tenant) *keyPool {
 		// Same key count: reuse the live health state across reloads.
 		return pool
 	}
-	pool := newKeyPool(keys)
+	pool := newKeyPool(keys).withHealth(s.health)
 	s.pools[tenant.Name] = pool
 	return pool
 }
