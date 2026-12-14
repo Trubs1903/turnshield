@@ -27,6 +27,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	var prepMs, upstreamMs, ttfbMs int64
 	reqID := r.Header.Get("X-Request-Id")
 	clientFamily, clientVersion := "", ""
+	keyUsed := ""
 	s.trackStart(reqID, "anonymous", r.URL.Path)
 	s.inflight.Add(1)
 	defer func() { s.inflight.Add(-1); s.trackEnd(reqID) }()
@@ -60,7 +61,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			"rid", r.Header.Get("X-Request-Id"),
 			"user_agent", r.Header.Get("User-Agent"),
 			"tenant", tenantName(tenant), "path", r.URL.Path, "protocol", proto.String(),
-			"client", clientFamily, "client_version", clientVersion,
+			"client", clientFamily, "client_version", clientVersion, "key", keyUsed,
 			"status", status, "turns_before", before, "turns_after", after,
 			"folded_turns", folded, "retried", retried,
 			"transcript_chars", transcriptChars, "lossless", lossless, "cache_key_set", cacheKeySet,
@@ -220,7 +221,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	prepMs = time.Since(started).Milliseconds()
 	upstreamStart := time.Now()
-	resp, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), payload, wantsStream(r, body), r.Header)
+	resp, servedBy, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), payload, wantsStream(r, body), r.Header)
+	keyUsed = servedBy
 	upstreamMs = time.Since(upstreamStart).Milliseconds()
 	if err != nil {
 		if r.Context().Err() != nil {
@@ -258,8 +260,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 					s.metrics.Counter("turnshield_retries_total", map[string]string{"tenant": tenant.Name}).Add(1)
 					tstats.Retries.Add(1)
 					retried = true
-					if retryResp, retryErr := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), retryPayload, wantsStream(r, body), r.Header); retryErr == nil {
+					if retryResp, retryKey, retryErr := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), retryPayload, wantsStream(r, body), r.Header); retryErr == nil {
 						resp = retryResp
+						keyUsed = retryKey
 					} else {
 						resp = &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"upstream unreachable on retry"}}`))}
 					}
@@ -486,7 +489,7 @@ func (s *Server) serveProbe(w http.ResponseWriter, r *http.Request, tenant *conf
 		}
 	}
 
-	resp, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, false, r.Header)
+	resp, _, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, false, r.Header)
 	if err != nil {
 		if r.Context().Err() != nil {
 			return 499
@@ -554,7 +557,7 @@ func advertiseContextLength(body []byte, ctx int) []byte {
 
 // forwardRaw proxies a body the shield does not understand.
 func (s *Server) forwardRaw(w http.ResponseWriter, r *http.Request, tenant *config.Tenant, proto turns.Protocol, raw []byte, retried *bool) int {
-	resp, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, wantsStream(r, nil), r.Header)
+	resp, _, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, wantsStream(r, nil), r.Header)
 	if err != nil {
 		if r.Context().Err() != nil {
 			return 499
@@ -733,7 +736,7 @@ func backoffFor(base time.Duration, attempt int) time.Duration {
 // next one, so a provider hiccup does not reach the client at all. This is the
 // part Magpie's turn guard deliberately leaves out: it forwards inference once
 // and returns whatever the relay said.
-func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool, clientHeaders http.Header) (*http.Response, error) {
+func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool, clientHeaders http.Header) (*http.Response, string, error) {
 	pool := s.poolFor(tenant)
 	cooldown := time.Duration(tenant.KeyCooldownSeconds) * time.Second
 	maxAttempts := tenant.TransientRetryMax
@@ -742,6 +745,7 @@ func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, 
 	}
 	var lastResp *http.Response
 	var lastErr error
+	servedBy := ""
 	attempt := 0
 	for _, key := range pool.order(time.Now()) {
 		if attempt >= maxAttempts {
@@ -751,13 +755,13 @@ func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, 
 		resp, err := s.do(ctx, tenant, key, method, path, payload, stream, clientHeaders)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, "", ctx.Err()
 			}
 			pool.fail(key, "network", cooldown, time.Now())
 			s.metrics.Counter("turnshield_key_failover_total", map[string]string{"tenant": tenant.Name, "reason": "network"}).Add(1)
 			lastErr = err
 			if err := sleepCtx(ctx, backoffFor(time.Duration(tenant.TransientBackoffMillis)*time.Millisecond, attempt)); err != nil {
-				return nil, err
+				return nil, "", err
 			}
 			continue
 		}
@@ -771,7 +775,9 @@ func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, 
 		}
 		if reason == "" {
 			pool.ok(key, time.Now())
-			return resp, nil
+			s.metrics.Counter("turnshield_key_used_total", map[string]string{"tenant": tenant.Name, "key": fingerprint(key)}).Add(1)
+			servedBy = fingerprint(key)
+			return resp, servedBy, nil
 		}
 		park := cooldownFor(reason, cooldown)
 		pool.fail(key, reason, park, time.Now())
@@ -780,16 +786,16 @@ func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, 
 			"tenant", tenant.Name, "key", fingerprint(key), "reason", reason, "attempt", attempt)
 		lastResp = resp
 		if err := sleepCtx(ctx, backoffFor(time.Duration(tenant.TransientBackoffMillis)*time.Millisecond, attempt)); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
 	if lastResp != nil {
-		return lastResp, nil
+		return lastResp, servedBy, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no upstream credential available")
 	}
-	return nil, lastErr
+	return nil, "", lastErr
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
