@@ -64,3 +64,11 @@ func TestDetectPiBareUserAgent(t *testing.T) {
 		t.Fatalf("got %q, want pi", family)
 	}
 }
+
+// Crush identifies itself as "Charm-Crush/v1.0.0 (https://charm.land)".
+func TestDetectCrushClient(t *testing.T) {
+	family, version := detectClient("Charm-Crush/v1.0.0 (https://charm.land)", "", "/v1/responses", false)
+	if family != "crush" || version != "v1.0.0" {
+		t.Fatalf("got %q/%q, want crush/v1.0.0", family, version)
+	}
+}

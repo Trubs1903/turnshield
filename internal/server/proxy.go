@@ -86,6 +86,11 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	s.trackTenant(reqID, tenant.Name)
 	clientFamily, clientVersion = detectClient(r.Header.Get("User-Agent"),
 		r.Header.Get("Originator"), r.URL.Path, false)
+	// A configured harness wins over guessing: this tenant presents itself upstream
+	// as codex (or whichever harness), so that is what it must be counted as.
+	if tenant.Harness != "" {
+		clientFamily = tenant.Harness
+	}
 	if clientFamily != "" {
 		s.tenantStatsFor(tenant.Name).clients.add(clientFamily)
 		s.metrics.Counter("turnshield_client_requests_total", map[string]string{
@@ -162,6 +167,19 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	policy := tenant.Policy
 	body, _ = turns.Normalize(body, proto)
 	body, cacheKeySet = turns.ApplyCacheKey(body, proto, tenant.Name, policy.CacheKey)
+	// A harness identity that upstream recognises comes with a session id. Relay
+	// prompt caches are keyed by it, so when the client sends none the shield reuses
+	// the prompt cache key it just derived: one conversation, one session.
+	if tenant.Harness != "" {
+		if key, ok := body["prompt_cache_key"].(string); ok && key != "" {
+			if r.Header.Get("session_id") == "" {
+				r.Header.Set("session_id", key)
+			}
+			if r.Header.Get("x-client-request-id") == "" {
+				r.Header.Set("x-client-request-id", key)
+			}
+		}
+	}
 	stats := turns.Analyze(body, proto)
 	before = stats.Turns
 

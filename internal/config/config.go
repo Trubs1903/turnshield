@@ -55,7 +55,12 @@ type Tenant struct {
 	Upstream string `json:"upstream"`
 	// Model, when set, replaces the model name in every translated request. Claude
 	// Code asks for claude-* models, which these relays do not serve.
-	Model        string            `json:"model"`
+	Model string `json:"model"`
+	// Harness names the coding agent this tenant presents itself as upstream
+	// (codex, pi, opencode…). Logs, metrics and the admin API report this instead of
+	// the raw client User-Agent, because a tenant fronting several clients must be
+	// identifiable as the harness the relay whitelists.
+	Harness      string            `json:"harness"`
 	ExtraHeaders map[string]string `json:"extra_headers"` // optional extra upstream headers
 	RPM          int               `json:"rpm"`           // requests per minute, 0 = unlimited
 	MaxInFlight  int               `json:"max_in_flight"`

@@ -419,3 +419,31 @@ func TestNormalizeKeepsReasoningField(t *testing.T) {
 		t.Fatalf("reasoning was altered: %v", out["reasoning"])
 	}
 }
+
+// A tenant configured as a harness must be reported as that harness, and must
+// carry a session id upstream: relay prompt caches are keyed by it.
+func TestTenantHarnessOverridesClientDetection(t *testing.T) {
+	var seenSession, seenAgent atomic.Value
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) {
+		seenSession.Store(r.Header.Get("session_id"))
+		seenAgent.Store(r.Header.Get("User-Agent"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","object":"response","output":[]}`))
+	}, 0, func(cfg *config.Config) {
+		cfg.Tenants[0].Harness = "codex"
+		cfg.Tenants[0].UserAgent = "codex_cli_rs/0.170.0"
+		cfg.Tenants[0].CacheKey = "derive"
+	})
+
+	resp := rig.post(t, "/v1/responses", map[string]any{"model": "m", "input": []any{
+		map[string]any{"type": "message", "role": "user", "content": "hi"}}}, "shk_test", false)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if got, _ := seenAgent.Load().(string); got != "codex_cli_rs/0.170.0" {
+		t.Fatalf("upstream User-Agent = %q", got)
+	}
+	if got, _ := seenSession.Load().(string); got == "" {
+		t.Fatal("no session_id reached the provider: the prompt cache cannot be keyed")
+	}
+}
