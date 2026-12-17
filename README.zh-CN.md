@@ -310,6 +310,14 @@ curl -s localhost:8788/metrics | head
 | `rpm` | int | `0` | 每分钟请求数，`0` = 不限 |
 | `max_in_flight` | int | `0` | 每租户并发上限，`0` = 不限 |
 | `extra_headers` | object | `{}` | 额外上游请求头（例如 `Originator`） |
+| `upstream_keys[]` | array | — | 凭证池；失败的 key 会被停用（见第 20 节） |
+| `model` | string | 空 | 为来自该租户的每个请求固定模型 |
+| `models[]` | array | 空 | 当服务商以未知模型拒绝时的有序回退模型列表 |
+| `model_park_seconds` | int | `300` | 被拒绝的模型在再次尝试前被跳过的时长 |
+| `stream_upstream` | bool | `false` | 以流式请求上游并重组，服务非流式客户端 |
+| `session_affinity` | bool | `true` | 将对话固定到为其服务的凭证（每个会话一个提示缓存） |
+| `loop_guard_requests` | int | `0` | 窗口内重复超过该次数的相同载荷将被本地拒绝；`0` 关闭 |
+| `loop_guard_window_seconds` | int | `10` | `loop_guard_requests` 的统计窗口 |
 | 策略字段 | — | 继承 | `cap`、`hard`、`target`、`keep_turns`、`retry_on_limit`、`max_input_tokens`、`cache_key` |
 
 ### 调参建议
@@ -342,7 +350,11 @@ curl -s localhost:8788/metrics | head
 |---|---|
 | `X-TurnShield-Version` | 服务版本 |
 | `X-TurnShield-Turns` | 改写后计入的轮次（服务商看到的数字） |
+| `X-TurnShield-Turns-Before` | 改写前计入的轮次 |
 | `X-TurnShield-Folded` | 移入转录的轮次数 |
+| `X-TurnShield-Kept-Turns` | 改写后保留完整结构的最近轮次数 |
+| `X-TurnShield-Transcript-Chars` | 移入逐字转录的字符数 |
+| `X-TurnShield-Model` | 实际发往上游的模型（固定或回退后） |
 | `X-TurnShield-Lossless` | 发生无损改写时为 `1` |
 | `X-TurnShield-Retry` | 走了重试路径时为 `1` |
 | `X-Request-Id` | 请求 id，日志中同样存在 |
@@ -357,6 +369,9 @@ curl -s localhost:8788/metrics | head
 | `turnshield_transcript_chars_total` | counter | `tenant` |
 | `turnshield_retries_total` | counter | `tenant` |
 | `turnshield_transient_retries_total` | counter | `tenant`、`reason` |
+| `turnshield_model_failover_total` | counter | `tenant` |
+| `turnshield_upstream_errors_total` | counter | `tenant`、`class` |
+| `turnshield_loop_guard_total` | counter | `tenant` |
 | `turnshield_prompt_tokens_total` | counter | `tenant` |
 | `turnshield_cache_read_tokens_total` | counter | `tenant` |
 | `turnshield_completion_tokens_total` | counter | `tenant` |
@@ -742,7 +757,35 @@ TurnShield 依据路径判断协议，而不是依据客户端名称，因此任
 ]
 ```
 
-## 25. 许可证
+## 25. 模型列表回退、凭证粘性与本地循环保护
+
+服务商的模型列表会随时变化：某个模型可能在下一次请求就从账户分组中消失，之后一直返回 `404 model_not_found`。
+
+TurnShield 不内置任何模型名称：`models` 默认为空，由使用者在租户配置中自行登记主模型与回退列表。
+
+```json
+"models": ["gpt-6.1-sol", "gpt-6.3-astra"],
+"model_park_seconds": 300,
+"session_affinity": true,
+"loop_guard_requests": 0,
+"loop_guard_window_seconds": 10
+```
+
+| 机制 | 行为 |
+|---|---|
+| 模型回退 | 先尝试生效模型（`model` 固定或客户端所选）；收到 `404 model_not_found` / `not supported by any configured account` 时，在同一请求内依次尝试 `models` |
+| 模型停用 | 被拒绝的模型在 `model_park_seconds`（默认 300）内被跳过，后续请求直接走回退，避免重复支付 404；成功后清除 |
+| 会话粘性 | 对话（`prompt_cache_key`，其次 `session_id`，再次 `x-client-request-id`）固定到曾为其服务的凭证，使一个会话保持一个服务商提示缓存，而不是在轮换的凭证池中被打散；凭证被停用时自动回退到正常轮换 |
+| 本地循环保护 | 可选开启（`loop_guard_requests > 0`）：窗口内相同载荷重复超过阈值时本地返回 `429 local_loop_guard` 与 `Retry-After`，避免触发服务商自己的循环检测 |
+| 用户消息上限拒绝 | 因用户消息过多返回 `400` 时，按 `user_target`（而非仅按轮次）做更深的无损改写并重试一次 |
+| 流重组重试 | 非流式客户端经 `stream_upstream` 服务时，若流在没有终止事件前结束，会在向客户端写出任何字节之前重试一次（带 `metadata.turnshield_retry` 标记） |
+| 错误分类 | 上游失败在日志与 `turnshield_upstream_errors_total{class}` 中统一分类（`relay_fault`、`relay_5xx`、`rate_limit`、`cache_pause`、`billing`、`auth`、`model_missing`、`loop_guard`、`client_error`、`stream_incomplete`） |
+
+热重载（`SIGHUP`）会在 key 列表内容变化时重建凭证池；内容不变时保留现有健康状态。
+
+---
+
+## 26. 许可证
 
 MIT，见 `LICENSE`。
 

@@ -89,7 +89,7 @@ func TestStatsExposeLatencyPercentiles(t *testing.T) {
 func TestModelsAdvertiseContextLength(t *testing.T) {
 	upstream := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"gpt-6.3-astra","owned_by":"openai"}]}`))
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"alt-model","owned_by":"openai"}]}`))
 	}
 	rig := newRigWith(t, upstream, 0, func(c *config.Config) {
 		c.Tenants[0].ContextLength = 262144

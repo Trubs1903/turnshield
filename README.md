@@ -310,6 +310,14 @@ Unknown keys are rejected at load time so typos fail fast instead of silently de
 | `rpm` | int | `0` | requests per minute, `0` = unlimited |
 | `max_in_flight` | int | `0` | concurrent requests per tenant, `0` = unlimited |
 | `extra_headers` | object | `{}` | extra upstream headers (e.g. `Originator`) |
+| `upstream_keys[]` | array | — | credential pool; failing keys are parked (see §20) |
+| `model` | string | empty | pin the model for every request from this tenant |
+| `models[]` | array | empty | ordered fallback models tried when the relay refuses the requested model as unknown |
+| `model_park_seconds` | int | `300` | how long a refused model is skipped before it is tried again |
+| `stream_upstream` | bool | `false` | serve a non-streaming client by streaming upstream and reassembling |
+| `session_affinity` | bool | `true` | pin a conversation to the credential that served it (one prompt cache per session) |
+| `loop_guard_requests` | int | `0` | refuse the same payload after this many repeats in the window; `0` disables |
+| `loop_guard_window_seconds` | int | `10` | window for `loop_guard_requests` |
 | policy fields | — | inherited | `cap`, `hard`, `target`, `keep_turns`, `retry_on_limit`, `max_input_tokens`, `cache_key` |
 
 ### Tuning guidance
@@ -342,7 +350,11 @@ Unknown keys are rejected at load time so typos fail fast instead of silently de
 |---|---|
 | `X-TurnShield-Version` | service version |
 | `X-TurnShield-Turns` | counted turns after re-encoding (what the provider sees) |
+| `X-TurnShield-Turns-Before` | counted turns before re-encoding |
 | `X-TurnShield-Folded` | turns moved into the transcript |
+| `X-TurnShield-Kept-Turns` | recent turns kept structured after re-encoding |
+| `X-TurnShield-Transcript-Chars` | characters moved into the verbatim transcript |
+| `X-TurnShield-Model` | model actually sent upstream (after pin or fallback) |
 | `X-TurnShield-Lossless` | `1` when a lossless re-encode happened |
 | `X-TurnShield-Retry` | `1` when the retry path was used |
 | `X-Request-Id` | request id, also present in logs |
@@ -357,6 +369,9 @@ Unknown keys are rejected at load time so typos fail fast instead of silently de
 | `turnshield_transcript_chars_total` | counter | `tenant` |
 | `turnshield_retries_total` | counter | `tenant` |
 | `turnshield_transient_retries_total` | counter | `tenant`, `reason` |
+| `turnshield_model_failover_total` | counter | `tenant` |
+| `turnshield_upstream_errors_total` | counter | `tenant`, `class` |
+| `turnshield_loop_guard_total` | counter | `tenant` |
 | `turnshield_prompt_tokens_total` | counter | `tenant` |
 | `turnshield_cache_read_tokens_total` | counter | `tenant` |
 | `turnshield_completion_tokens_total` | counter | `tenant` |
@@ -813,7 +828,38 @@ Example: one TurnShield serving three clients.
 ]
 ```
 
-## 25. License
+## 25. Model roster fallback, sticky credentials, and the local loop guard
+
+The relay's roster changes without notice: a model can disappear from an account
+group between two turns and answer `404 model_not_found` from then on.
+
+TurnShield ships no model names: `models` is empty by default and the operator
+registers the primary model and any fallback list in the tenant config.
+
+```json
+"models": ["gpt-6.1-sol", "gpt-6.3-astra"],
+"model_park_seconds": 300,
+"session_affinity": true,
+"loop_guard_requests": 0,
+"loop_guard_window_seconds": 10
+```
+
+| Mechanism | Behaviour |
+|---|---|
+| model fallback | the effective model (`model` pin or the client's choice) is tried first; on `404 model_not_found` / `not supported by any configured account` the shield tries the next model in `models` inside the same request |
+| model parking | a refused model is skipped for `model_park_seconds` (default 300) so the next request goes straight to the fallback instead of paying the 404 again; the entry is cleared on success |
+| session affinity | a conversation (`prompt_cache_key`, then `session_id`, then `x-client-request-id`) is pinned to the credential that served it, so one session keeps one provider-side prompt cache instead of splitting it across a rotating pool; a parked credential falls back to normal rotation |
+| local loop guard | opt-in (`loop_guard_requests > 0`): the same payload repeated more than the threshold inside the window is refused locally with `429 local_loop_guard` and `Retry-After`, instead of tripping the relay's own loop detector |
+| user-message refusal | a `400` refusal for too many user messages triggers a deeper re-encode bounded by `user_target` (not only by turns) and one retry |
+| stream reassembly retry | when a non-streaming client is served through `stream_upstream`, a stream that ends before its terminal event is retried once (with a `metadata.turnshield_retry` marker) before any byte is written to the client |
+| error classes | upstream failures are classified once (`relay_fault`, `relay_5xx`, `rate_limit`, `cache_pause`, `billing`, `auth`, `model_missing`, `loop_guard`, `client_error`, `stream_incomplete`) in logs and `turnshield_upstream_errors_total{class}` |
+
+Hot reload (`SIGHUP`) rebuilds a credential pool when the key list content
+changes, while a reload with unchanged credentials keeps the live health state.
+
+---
+
+## 26. License
 
 MIT. See `LICENSE`.
 

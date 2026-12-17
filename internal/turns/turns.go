@@ -542,6 +542,30 @@ func Normalize(body map[string]any, proto Protocol) (map[string]any, bool) {
 	return out, changed
 }
 
+// reUserLimit matches the relay's second, independent cap: too many user
+// messages. It is distinct from the turn cap because folding by turns alone can
+// still leave too many user messages in the kept window.
+var reUserLimit = regexp.MustCompile(`(?i)(too many user (?:messages|msgs)|user[_ ]?(?:message|msg)s?[_ ]?(?:limit|cap)|user message limit|user_messages?_limit|input holds more than \d+ user messages)`)
+var reUserNumber = regexp.MustCompile(`(?i)(\d{1,4})\s*user\s*(?:messages|msgs)`)
+
+// UserLimitError reports whether an upstream response is the user-message cap
+// refusal and, when the provider states the cap, that number.
+func UserLimitError(status int, body []byte) (int, bool) {
+	if status != 400 && status != 413 && status != 422 {
+		return 0, false
+	}
+	text := string(body)
+	if !reUserLimit.MatchString(text) {
+		return 0, false
+	}
+	if m := reUserNumber.FindStringSubmatch(text); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n >= 2 && n <= 10000 {
+			return n, true
+		}
+	}
+	return 0, true
+}
+
 // limitPatterns match the wording gateways use when the per-request turn cap is hit.
 var (
 	reTurnLimit  = regexp.MustCompile(`(?i)(session_turn_limit_exceeded|turn[_ ]limit|model turns|回复\s*\d+\s*轮|轮次上限|too many (?:model )?turns)`)

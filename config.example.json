@@ -15,11 +15,15 @@
   "tenants": [
     {
       "name": "hermes",
-      "keys": ["${TURNSHIELD_KEY_HERMES}"],
-      "upstream_key": "${XINGCHI_API_KEY}",
+      "keys": [
+        "${TURNSHIELD_KEY_HERMES}"
+      ],
       "user_agent": "",
       "rpm": 240,
-      "max_in_flight": 8
+      "max_in_flight": 8,
+      "upstream_keys": [
+        "${XINGCHI_API_KEY}"
+      ]
     }
   ]
 }

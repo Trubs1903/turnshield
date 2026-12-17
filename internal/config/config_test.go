@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func write(t *testing.T, body string) string {
@@ -73,5 +74,56 @@ func TestDefaultUserAgentIsEmpty(t *testing.T) {
 	}
 	if cfg.Tenants[0].UserAgent != "" {
 		t.Fatalf("user_agent must default to empty (pass-through), got %q", cfg.Tenants[0].UserAgent)
+	}
+}
+
+func TestTenantModelChainAndNewFields(t *testing.T) {
+	cfg, err := Load(write(t, `{"upstream":"http://example.test/v1","tenants":[{
+	  "name":"a","keys":["k"],"upstream_key":"x",
+	  "model":"test-model",
+	  "models":[" test-model ","alt-model","alt-model",""],
+	  "model_park_seconds":120,
+	  "session_affinity":false,
+	  "loop_guard_requests":3,
+	  "loop_guard_window_seconds":15
+	}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenant := &cfg.Tenants[0]
+	if len(tenant.Models) != 2 || tenant.Models[0] != "test-model" || tenant.Models[1] != "alt-model" {
+		t.Fatalf("models = %v, want trimmed and deduplicated order", tenant.Models)
+	}
+	chain := tenant.ModelChain("client-model")
+	want := []string{"test-model", "alt-model"}
+	if len(chain) != len(want) || chain[0] != want[0] || chain[1] != want[1] {
+		t.Fatalf("chain = %v, want %v", chain, want)
+	}
+	if tenant.AffinityEnabled() {
+		t.Fatal("session_affinity:false must disable affinity")
+	}
+	if tenant.ModelParkDuration() != 120*time.Second {
+		t.Fatalf("park duration = %v", tenant.ModelParkDuration())
+	}
+	if tenant.LoopGuardWindow() != 15*time.Second {
+		t.Fatalf("loop guard window = %v", tenant.LoopGuardWindow())
+	}
+
+	fallbackOnly := Tenant{Models: []string{"m2"}}
+	if got := fallbackOnly.ModelChain("m1"); len(got) != 2 || got[0] != "m1" || got[1] != "m2" {
+		t.Fatalf("chain without pin = %v, want [m1 m2]", got)
+	}
+	if !fallbackOnly.AffinityEnabled() {
+		t.Fatal("nil session_affinity must mean enabled")
+	}
+	if fallbackOnly.ModelParkDuration() != 5*time.Minute {
+		t.Fatalf("default park duration = %v", fallbackOnly.ModelParkDuration())
+	}
+	if fallbackOnly.LoopGuardWindow() != 10*time.Second {
+		t.Fatalf("default loop window = %v", fallbackOnly.LoopGuardWindow())
+	}
+	var nilTenant *Tenant
+	if got := nilTenant.ModelChain("m"); len(got) != 1 || got[0] != "m" {
+		t.Fatalf("nil tenant chain = %v", got)
 	}
 }

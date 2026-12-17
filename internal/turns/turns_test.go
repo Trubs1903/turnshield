@@ -30,7 +30,7 @@ func responsesBody(turns int, callsPerTurn int) map[string]any {
 		}
 		items = append(items, map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": fmt.Sprintf("USR-%03d-END", turn)}}})
 	}
-	return map[string]any{"model": "gpt-6.3-astra", "input": items, "store": true}
+	return map[string]any{"model": "alt-model", "input": items, "store": true}
 }
 
 func TestAnalyzeCountsAssistantsAndCalls(t *testing.T) {
@@ -313,5 +313,33 @@ func TestAnalyzeCountsUserMessagesOnly(t *testing.T) {
 	}
 	if got.Turns != 1 {
 		t.Fatalf("turns = %d, want 1", got.Turns)
+	}
+}
+
+func TestUserLimitError(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		wantOK bool
+		wantN  int
+	}{
+		{"too many user messages", 400, `{"error":{"message":"too many user messages"}}`, true, 0},
+		{"input holds more than", 400, `{"error":{"message":"input holds more than 20 user messages"}}`, true, 20},
+		{"user_message_limit", 400, `{"error":{"code":"user_message_limit_exceeded"}}`, true, 0},
+		{"turn limit is not a user cap", 400, `{"error":{"message":"session_turn_limit_exceeded: too many model turns"}}`, false, 0},
+		{"wrong status", 500, `too many user messages`, false, 0},
+		{"plain error", 400, `{"error":{"message":"bad request"}}`, false, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n, ok := UserLimitError(tc.status, []byte(tc.body))
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tc.wantOK)
+			}
+			if n != tc.wantN {
+				t.Fatalf("limit = %d, want %d", n, tc.wantN)
+			}
+		})
 	}
 }

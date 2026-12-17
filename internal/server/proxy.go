@@ -36,6 +36,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	var tenant *config.Tenant
 	before, after, folded, retried := 0, 0, 0, false
 	transcriptChars, lossless, cacheKeySet := 0, false, false
+	keptTurns := 0
+	modelUsed := ""
 
 	defer func() {
 		// "errors" means real failures, not probe noise: upstream 404s come from
@@ -62,6 +64,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			"user_agent", r.Header.Get("User-Agent"),
 			"tenant", tenantName(tenant), "path", r.URL.Path, "protocol", proto.String(),
 			"client", clientFamily, "client_version", clientVersion, "key", keyUsed,
+			"model", modelUsed,
+			"upstream_user_agent", effectiveUserAgent(tenant, r.Header.Get("User-Agent")),
 			"status", status, "turns_before", before, "turns_after", after,
 			"folded_turns", folded, "retried", retried,
 			"transcript_chars", transcriptChars, "lossless", lossless, "cache_key_set", cacheKeySet,
@@ -207,6 +211,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		if res, ok := turns.Fold(body, proto, limit, keepTurns); ok {
 			body = res.Body
 			folded += res.FoldedTurns
+			keptTurns = res.KeptTurns
 			transcriptChars += res.Transcript
 			lossless = res.Lossless
 			tstats.Folds.Add(1)
@@ -230,17 +235,87 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			"user_msgs_after", afterStats.UserMsgs, "user_cap", policy.UserCap)
 	}
 
-	payload, err := encode(body)
-	if err != nil {
-		status = http.StatusInternalServerError
-		writeError(w, status, "encode_failed", err.Error())
-		return
+	if tenant.Model != "" {
+		// A tenant may pin one model. The relay roster changes under the client's
+		// feet (a model can disappear from an account's group), and the client has no
+		// way to know; pinning the model here keeps it working without a client edit.
+		body["model"] = tenant.Model
+	}
+	affinity := ""
+	if tenant.AffinityEnabled() {
+		affinity = affinityID(r, body)
 	}
 
-	prepMs = time.Since(started).Milliseconds()
+	clientStream := wantsStream(r, body)
+	aggregate := false
+	if !clientStream && tenant.StreamUpstream && proto == turns.Responses {
+		// The relay serves /v1/responses only in streaming mode. Ask for a stream and
+		// reassemble it, so a non-streaming client is not told the provider failed.
+		body["stream"] = true
+		aggregate = true
+	}
+
+	// The effective model is tried first, then the tenant's fallback chain. A
+	// model the relay refuses as unknown is parked for a window so the next
+	// request goes straight to the fallback instead of paying the 404 again.
+	requestedModel, _ := body["model"].(string)
+	chain := s.modelChainFor(tenant, requestedModel, time.Now())
+	if len(chain) == 0 {
+		chain = []string{""}
+	}
+	var payload []byte
+	var resp *http.Response
+	var servedBy string
 	upstreamStart := time.Now()
-	resp, servedBy, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), payload, wantsStream(r, body), r.Header)
-	keyUsed = servedBy
+	for i, candidate := range chain {
+		if candidate != "" {
+			body["model"] = candidate
+		}
+		encoded, encErr := encode(body)
+		if encErr != nil {
+			status = http.StatusInternalServerError
+			writeError(w, status, "encode_failed", encErr.Error())
+			return
+		}
+		payload = encoded
+		if i == 0 {
+			prepMs = time.Since(started).Milliseconds()
+		}
+		if allowed, retryAfter := s.allowLocalRequest(tenant.Name, tenant.LoopGuardRequests, tenant.LoopGuardWindow(), payload, time.Now()); !allowed {
+			s.metrics.Counter("turnshield_loop_guard_total", map[string]string{"tenant": tenant.Name}).Add(1)
+			s.log.Warn("identical request repeated inside the loop window; refusing locally",
+				"rid", r.Header.Get("X-Request-Id"), "tenant", tenant.Name,
+				"window_ms", tenant.LoopGuardWindow().Milliseconds())
+			status = http.StatusTooManyRequests
+			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds()+0.999)))
+			writeError(w, status, "local_loop_guard", "the same request was sent too many times in a short window; the relay treats that as a loop")
+			return
+		}
+		resp, servedBy, err = s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), payload, clientStream || aggregate, r.Header, affinity)
+		if err != nil {
+			break
+		}
+		if resp.StatusCode == http.StatusNotFound && i < len(chain)-1 {
+			if modelMissingBody(peekBody(resp, 64<<10)) {
+				_ = resp.Body.Close()
+				s.parkModel(tenant.Name, candidate, tenant.ModelParkDuration(), time.Now())
+				s.metrics.Counter("turnshield_model_failover_total", map[string]string{"tenant": tenant.Name}).Add(1)
+				s.log.Warn("model unavailable upstream, trying the next one",
+					"rid", r.Header.Get("X-Request-Id"), "tenant", tenant.Name,
+					"from", candidate, "to", chain[i+1])
+				resp = nil
+				continue
+			}
+		}
+		modelUsed = candidate
+		if candidate != "" {
+			s.clearParkedModel(tenant.Name, candidate)
+		}
+		break
+	}
+	if resp != nil {
+		keyUsed = servedBy
+	}
 	upstreamMs = time.Since(upstreamStart).Milliseconds()
 	if err != nil {
 		if r.Context().Err() != nil {
@@ -252,60 +327,160 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, "upstream_unreachable", err.Error())
 		return
 	}
+	if resp == nil {
+		status = http.StatusBadGateway
+		writeError(w, status, "upstream_unreachable", "no upstream response")
+		return
+	}
 
 	if resp.StatusCode >= 400 && policy.RetryOnLimit != nil && *policy.RetryOnLimit {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		if _, isLimit := turns.LimitError(resp.StatusCode, errBody); isLimit {
+		errPrefix, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		origBody := resp.Body
+		turnLimit, isTurnLimit := turns.LimitError(resp.StatusCode, errPrefix)
+		_, isUserLimit := turns.UserLimitError(resp.StatusCode, errPrefix)
+		if isTurnLimit || isUserLimit {
 			// The provider counts differently than we do (or its cap is lower):
-			// fold deeper and retry exactly once.
+			// fold deeper and retry exactly once. A user-message refusal needs a
+			// window bounded by user messages, not only by turns.
 			deeper := policy.Target / 2
 			if deeper < 10 {
 				deeper = 10
+			}
+			if isUserLimit && !isTurnLimit {
+				deeper = policy.UserTarget / 2
+				if deeper < 2 {
+					deeper = 2
+				}
+			}
+			if isTurnLimit && turnLimit > 0 && turnLimit/2 < deeper {
+				deeper = turnLimit / 2
+				if deeper < 2 {
+					deeper = 2
+				}
 			}
 			keep := policy.KeepTurns
 			if keep > 6 {
 				keep = 6
 			}
+			if keep > deeper {
+				keep = deeper
+			}
+			replaced := false
 			if res, okFold := turns.Fold(body, proto, deeper, keep); okFold {
 				folded += res.FoldedTurns
+				keptTurns = res.KeptTurns
 				transcriptChars += res.Transcript
 				tstats.Folds.Add(1)
 				tstats.TranscriptChars.Add(int64(res.Transcript))
 				lossless = res.Lossless
 				after = turns.Analyze(res.Body, proto).Turns
-				if retryPayload, err := encode(res.Body); err == nil {
+				if retryPayload, encErr := encode(res.Body); encErr == nil {
 					s.metrics.Counter("turnshield_retries_total", map[string]string{"tenant": tenant.Name}).Add(1)
 					tstats.Retries.Add(1)
 					retried = true
-					if retryResp, retryKey, retryErr := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), retryPayload, wantsStream(r, body), r.Header); retryErr == nil {
+					if retryResp, retryKey, retryErr := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), retryPayload, clientStream || aggregate, r.Header, affinity); retryErr == nil && retryResp != nil {
 						resp = retryResp
 						keyUsed = retryKey
 					} else {
 						resp = &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"upstream unreachable on retry"}}`))}
 					}
+					replaced = true
 				}
 			}
+			if replaced {
+				_ = origBody.Close()
+			} else {
+				// The retry could not happen: give the client the complete original
+				// error body instead of the bounded prefix used to classify it.
+				resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(errPrefix), origBody), Closer: origBody}
+			}
 		} else {
-			resp = &http.Response{StatusCode: resp.StatusCode, Header: resp.Header, Body: io.NopCloser(strings.NewReader(string(errBody)))}
+			resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(errPrefix), origBody), Closer: origBody}
 		}
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+	}()
 
 	status = resp.StatusCode
+	var capture captureBuffer
+	if aggregate && status < 400 {
+		// The streamed reply is still fully buffered here, so a stream that ends
+		// without its terminal event can be retried once before any byte reaches
+		// the client. This is the one mid-stream failure that is recoverable.
+		var out []byte
+		var lastErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			// Keep only the reply being judged: an earlier failed stream must not
+			// leak its bytes into usage accounting.
+			capture.buf.Reset()
+			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+			_ = resp.Body.Close()
+			if readErr != nil {
+				lastErr = readErr
+			} else {
+				_, _ = capture.Write(raw)
+				agg, aggErr := aggregateResponsesStream(raw)
+				if aggErr == nil {
+					out = agg
+					lastErr = nil
+				} else {
+					lastErr = aggErr
+				}
+			}
+			if lastErr == nil {
+				copyUpstreamHeaders(w.Header(), resp.Header)
+				setShieldHeaders(w, before, after, folded, keptTurns, transcriptChars, lossless, retried, modelUsed)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-TurnShield-StreamUpstream", "1")
+				w.WriteHeader(status)
+				_, _ = w.Write(out)
+				recordUsage(s, tenant, tstats, capture.Bytes(), true, &before, &after, r)
+				return
+			}
+			s.metrics.Counter("turnshield_stream_upstream_failed_total", map[string]string{"tenant": tenant.Name}).Add(1)
+			s.metrics.Counter("turnshield_upstream_errors_total", map[string]string{"tenant": tenant.Name, "class": "stream_incomplete"}).Add(1)
+			if attempt == 1 || r.Context().Err() != nil {
+				break
+			}
+			// A byte-identical retry would trip the relay's loop guard, so mark it.
+			s.log.Warn("streamed reply ended early; retrying once",
+				"rid", reqID, "tenant", tenant.Name, "error", lastErr)
+			retried = true
+			tstats.Retries.Add(1)
+			s.metrics.Counter("turnshield_retries_total", map[string]string{"tenant": tenant.Name}).Add(1)
+			nextResp, nextKey, retryErr := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), withRetryMarker(payload, attempt+2), true, r.Header, affinity)
+			if retryErr != nil {
+				lastErr = retryErr
+				break
+			}
+			if nextResp == nil {
+				break
+			}
+			resp = nextResp
+			keyUsed = nextKey
+			status = resp.StatusCode
+			if status >= 400 {
+				capture.buf.Reset()
+				break
+			}
+		}
+		if status < 400 {
+			s.log.Warn("could not reassemble the streamed reply", "rid", reqID, "tenant", tenant.Name, "error", lastErr)
+			status = http.StatusBadGateway
+			writeError(w, status, "stream_reassemble_failed", lastErr.Error())
+			return
+		}
+		// A retry answered with an upstream error: fall through to the normal
+		// error path below so the client sees the real status and body.
+	}
+
 	copyUpstreamHeaders(w.Header(), resp.Header)
-	w.Header().Set("X-TurnShield-Version", Version)
-	w.Header().Set("X-TurnShield-Turns", strconv.Itoa(after))
-	w.Header().Set("X-TurnShield-Folded", strconv.Itoa(folded))
-	if lossless {
-		w.Header().Set("X-TurnShield-Lossless", "1")
-	}
-	if retried {
-		w.Header().Set("X-TurnShield-Retry", "1")
-	}
+	setShieldHeaders(w, before, after, folded, keptTurns, transcriptChars, lossless, retried, modelUsed)
 	w.WriteHeader(status)
 
-	var capture captureBuffer
 	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		// Watchdog: a provider that goes completely silent mid-stream would hold the
 		// client for minutes. Abort the stream instead so the client can retry.
@@ -337,6 +512,17 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		recordUsage(s, tenant, tstats, capture.Bytes(), true, &before, &after, r)
 		return
 	}
+	if resp.StatusCode >= 400 && !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		// Relay errors carry the reason in the body. Keep a bounded copy in the log
+		// and classify it once, so logs, metrics and the admin surface agree on
+		// what kind of fault reached the client.
+		peeked := peekBody(resp, 512)
+		class := classifyUpstreamError(resp.StatusCode, peeked)
+		s.metrics.Counter("turnshield_upstream_errors_total", map[string]string{"tenant": tenant.Name, "class": class}).Add(1)
+		s.log.Warn("upstream returned an error", "rid", reqID, "tenant", tenant.Name,
+			"status", resp.StatusCode, "class", class, "body", strings.TrimSpace(string(peeked)))
+	}
+
 	if anthropicIn {
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 		if readErr != nil {
@@ -356,6 +542,80 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = io.Copy(io.MultiWriter(w, &capture), resp.Body)
 	recordUsage(s, tenant, tstats, capture.Bytes(), false, &before, &after, r)
+}
+
+// effectiveUserAgent mirrors what do() sends upstream: the tenant identity when one
+// is configured, otherwise the client's own User-Agent. Logging the client value
+// alone made a spoofed tenant look like it was not spoofing.
+func effectiveUserAgent(tenant *config.Tenant, clientUA string) string {
+	if tenant != nil && tenant.UserAgent != "" {
+		return tenant.UserAgent
+	}
+	if clientUA == "" {
+		return "turnshield/" + Version
+	}
+	return clientUA
+}
+
+// affinityID names the conversation a request belongs to for credential
+// stickiness. The prompt cache key is the natural identity because the relay
+// caches keyed by it; session headers are the fallback.
+func affinityID(r *http.Request, body map[string]any) string {
+	if key, ok := body["prompt_cache_key"].(string); ok {
+		if key = strings.TrimSpace(key); key != "" {
+			return truncateAffinity(key)
+		}
+	}
+	if v := strings.TrimSpace(r.Header.Get("session_id")); v != "" {
+		return truncateAffinity(v)
+	}
+	if v := strings.TrimSpace(r.Header.Get("x-client-request-id")); v != "" {
+		return truncateAffinity(v)
+	}
+	return ""
+}
+
+func truncateAffinity(s string) string {
+	if len(s) > 200 {
+		return s[:200]
+	}
+	return s
+}
+
+// setShieldHeaders writes the decision headers every response carries, so a
+// client or an operator can see what the shield did: fold counts, the verbatim
+// transcript size and the model actually used upstream.
+func setShieldHeaders(w http.ResponseWriter, before, after, folded, keptTurns, transcriptChars int, lossless, retried bool, modelUsed string) {
+	w.Header().Set("X-TurnShield-Version", Version)
+	w.Header().Set("X-TurnShield-Turns", strconv.Itoa(after))
+	w.Header().Set("X-TurnShield-Turns-Before", strconv.Itoa(before))
+	w.Header().Set("X-TurnShield-Folded", strconv.Itoa(folded))
+	w.Header().Set("X-TurnShield-Kept-Turns", strconv.Itoa(keptTurns))
+	w.Header().Set("X-TurnShield-Transcript-Chars", strconv.Itoa(transcriptChars))
+	if modelUsed != "" {
+		w.Header().Set("X-TurnShield-Model", headerSafe(modelUsed))
+	}
+	if lossless {
+		w.Header().Set("X-TurnShield-Lossless", "1")
+	}
+	if retried {
+		w.Header().Set("X-TurnShield-Retry", "1")
+	}
+}
+
+// headerSafe bounds a client-influenced value before it goes into a response
+// header: model names come from the request body and must not inject control
+// characters or inflate header size.
+func headerSafe(v string) string {
+	if len(v) > 120 {
+		v = v[:120]
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, v)
 }
 
 // isAnthropicPath reports whether the request came in on the Anthropic wire
@@ -463,6 +723,13 @@ func (s *Server) checkCacheQuality(tenant *config.Tenant, tstats *tenantStats) {
 
 // captureBuffer keeps the last bytes of a response so usage can be parsed
 // without buffering a whole stream.
+// multiReadCloser replays a buffered prefix before the rest of a response body,
+// so peeking at a 404 does not truncate a body the client is meant to receive.
+type multiReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
 type captureBuffer struct {
 	buf bytes.Buffer
 }
@@ -507,7 +774,7 @@ func (s *Server) serveProbe(w http.ResponseWriter, r *http.Request, tenant *conf
 		}
 	}
 
-	resp, _, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, false, r.Header)
+	resp, _, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, false, r.Header, "")
 	if err != nil {
 		if r.Context().Err() != nil {
 			return 499
@@ -598,7 +865,7 @@ func advertiseContextLength(body []byte, ctx int, levels []string) []byte {
 
 // forwardRaw proxies a body the shield does not understand.
 func (s *Server) forwardRaw(w http.ResponseWriter, r *http.Request, tenant *config.Tenant, proto turns.Protocol, raw []byte, retried *bool) int {
-	resp, _, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, wantsStream(r, nil), r.Header)
+	resp, _, err := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), raw, wantsStream(r, nil), r.Header, "")
 	if err != nil {
 		if r.Context().Err() != nil {
 			return 499
@@ -768,13 +1035,15 @@ func retryableBody(body []byte) (string, bool) {
 	return "", false
 }
 
-// peekBody reads a bounded prefix and puts it back, so a retry decision can
-// look at the error payload without consuming the response.
+// peekBody reads a bounded prefix for a decision or a log line and puts the
+// whole body back: the prefix is replayed before the unread tail. The old
+// version replaced the body with the prefix alone, silently truncating any
+// upstream error body longer than the peek limit before the client received it.
 func peekBody(resp *http.Response, limit int64) []byte {
-	buf, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
-	resp.Body.Close()
-	resp.Body = io.NopCloser(bytes.NewReader(buf))
-	return buf
+	prefix, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
+	rest := resp.Body
+	resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(prefix), rest), Closer: rest}
+	return prefix
 }
 
 // withRetryMarker adds a retry counter to the request metadata so a retry is not
@@ -817,7 +1086,7 @@ func backoffFor(base time.Duration, attempt int) time.Duration {
 // next one, so a provider hiccup does not reach the client at all. This is the
 // part Magpie's turn guard deliberately leaves out: it forwards inference once
 // and returns whatever the relay said.
-func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool, clientHeaders http.Header) (*http.Response, string, error) {
+func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, method, path string, payload []byte, stream bool, clientHeaders http.Header, affinity string) (*http.Response, string, error) {
 	pool := s.poolFor(tenant)
 	cooldown := time.Duration(tenant.KeyCooldownSeconds) * time.Second
 	maxAttempts := tenant.TransientRetryMax
@@ -828,7 +1097,11 @@ func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, 
 	var lastErr error
 	servedBy := ""
 	attempt := 0
-	for _, key := range pool.order(time.Now()) {
+	orderAffinity := ""
+	if tenant.AffinityEnabled() {
+		orderAffinity = affinity
+	}
+	for _, key := range pool.orderFor(orderAffinity, time.Now()) {
 		if attempt >= maxAttempts {
 			break
 		}
@@ -864,7 +1137,13 @@ func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, 
 			}
 		}
 		if reason == "" {
-			pool.ok(key, time.Now())
+			now := time.Now()
+			pool.ok(key, now)
+			if orderAffinity != "" {
+				// Pin the conversation to the credential that served it, so the
+				// provider-side prompt cache for this session keeps hitting.
+				pool.remember(orderAffinity, key, now)
+			}
 			s.metrics.Counter("turnshield_key_used_total", map[string]string{"tenant": tenant.Name, "key": fingerprint(key)}).Add(1)
 			servedBy = fingerprint(key)
 			return resp, servedBy, nil
@@ -874,6 +1153,9 @@ func (s *Server) withTransientRetry(ctx context.Context, tenant *config.Tenant, 
 		s.metrics.Counter("turnshield_key_failover_total", map[string]string{"tenant": tenant.Name, "reason": reason}).Add(1)
 		s.log.Warn("upstream credential parked, trying the next one",
 			"tenant", tenant.Name, "key", fingerprint(key), "reason", reason, "attempt", attempt)
+		if lastResp != nil && lastResp != resp {
+			_ = lastResp.Body.Close()
+		}
 		lastResp = resp
 		if err := sleepCtx(ctx, backoffFor(time.Duration(tenant.TransientBackoffMillis)*time.Millisecond, attempt)); err != nil {
 			return nil, "", err
@@ -907,4 +1189,44 @@ func tenantName(t *config.Tenant) string {
 		return "anonymous"
 	}
 	return t.Name
+}
+
+// aggregateResponsesStream turns a Responses SSE stream into the single JSON
+// object a non-streaming client expects. The terminal event already carries the
+// complete reply, so nothing has to be reconstructed from deltas.
+func aggregateResponsesStream(payload []byte) ([]byte, error) {
+	var completed []byte
+	var failure []byte
+	for _, line := range bytes.Split(payload, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			continue
+		}
+		data := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+		if len(data) == 0 || data[0] != '{' {
+			continue
+		}
+		var event map[string]any
+		if err := json.Unmarshal(data, &event); err != nil {
+			continue
+		}
+		eventType, _ := event["type"].(string)
+		switch eventType {
+		case "response.completed", "response.incomplete":
+			if resp, ok := event["response"].(map[string]any); ok {
+				if raw, err := json.Marshal(resp); err == nil {
+					completed = raw
+				}
+			}
+		case "response.failed", "error":
+			failure = append([]byte(nil), data...)
+		}
+	}
+	if completed != nil {
+		return completed, nil
+	}
+	if failure != nil {
+		return failure, nil
+	}
+	return nil, errors.New("the upstream stream ended without a terminal response event")
 }

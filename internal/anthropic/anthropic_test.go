@@ -117,7 +117,7 @@ func TestToResponsesImageAndEmptyBlocks(t *testing.T) {
 }
 
 func TestFromResponsesToolUseStopsWithToolUse(t *testing.T) {
-	raw := []byte(`{"id":"resp_1","model":"gpt-6.3-astra","status":"completed",
+	raw := []byte(`{"id":"resp_1","model":"alt-model","status":"completed",
 		"output":[
 			{"type":"message","role":"assistant","content":[{"type":"output_text","text":"reading"}]},
 			{"type":"function_call","call_id":"toolu_9","name":"Read","arguments":"{\"path\":\"y\"}"}
@@ -159,7 +159,7 @@ func TestFromResponsesToolUseStopsWithToolUse(t *testing.T) {
 func TestStreamTranslatorEmitsAnthropicEvents(t *testing.T) {
 	upstream := strings.Join([]string{
 		`event: response.created
-data: {"type":"response.created","response":{"id":"resp_2","model":"gpt-6.3-astra","usage":{"input_tokens":42}}}`,
+data: {"type":"response.created","response":{"id":"resp_2","model":"alt-model","usage":{"input_tokens":42}}}`,
 		`event: response.output_text.delta
 data: {"type":"response.output_text.delta","delta":"Hel"}`,
 		`event: response.output_text.delta

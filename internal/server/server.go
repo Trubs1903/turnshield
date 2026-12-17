@@ -42,23 +42,27 @@ var hopHeaders = map[string]bool{
 
 // Server is the shield.
 type Server struct {
-	cfgPtr      atomic.Pointer[config.Config]
-	client      *http.Client
-	metrics     *metrics.Registry
-	log         *slog.Logger
-	mu          sync.RWMutex
-	limiters    map[string]*limiter
-	stats       map[string]*tenantStats
-	poolsMu     sync.Mutex
-	pools       map[string]*keyPool
-	cacheWarned map[string]time.Time
-	health      *healthBook
-	inflight    atomic.Int64
-	started     time.Time
-	probeMu     sync.Mutex
-	probes      map[string]probeEntry
-	activeMu    sync.Mutex
-	active      map[string]activeRequest
+	cfgPtr           atomic.Pointer[config.Config]
+	client           *http.Client
+	metrics          *metrics.Registry
+	log              *slog.Logger
+	mu               sync.RWMutex
+	limiters         map[string]*limiter
+	stats            map[string]*tenantStats
+	poolsMu          sync.Mutex
+	pools            map[string]*keyPool
+	cacheWarned      map[string]time.Time
+	health           *healthBook
+	modelMu          sync.Mutex
+	modelParkedUntil map[string]time.Time
+	loopMu           sync.Mutex
+	loopSeen         map[string]map[string][]time.Time
+	inflight         atomic.Int64
+	started          time.Time
+	probeMu          sync.Mutex
+	probes           map[string]probeEntry
+	activeMu         sync.Mutex
+	active           map[string]activeRequest
 }
 
 // tenantStats are per-tenant counters shown by /admin/stats.
@@ -194,6 +198,15 @@ func (s *Server) Reload(cfg *config.Config) {
 		s.limiters[t.Name] = newLimiter(t.RPM, t.MaxInFlight)
 	}
 	s.mu.Unlock()
+	// A reload may change the model roster or loop policy, so runtime caches
+	// derived from the old config are dropped: a model refused under the old
+	// list must be tried again under the new one.
+	s.modelMu.Lock()
+	s.modelParkedUntil = nil
+	s.modelMu.Unlock()
+	s.loopMu.Lock()
+	s.loopSeen = nil
+	s.loopMu.Unlock()
 	s.log.Info("config reloaded", "tenants", len(cfg.Tenants), "upstream", cfg.Upstream)
 }
 

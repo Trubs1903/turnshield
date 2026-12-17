@@ -103,7 +103,7 @@ func responsesBody(turnsCount, callsPerTurn int) map[string]any {
 		}
 		items = append(items, map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": fmt.Sprintf("go on %d", turn)}}})
 	}
-	return map[string]any{"model": "gpt-6.3-astra", "input": items, "store": true, "previous_response_id": "resp_old"}
+	return map[string]any{"model": "alt-model", "input": items, "store": true, "previous_response_id": "resp_old"}
 }
 
 func TestMissingKeyIsRejected(t *testing.T) {

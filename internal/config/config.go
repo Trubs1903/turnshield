@@ -60,14 +60,38 @@ type Tenant struct {
 	// (codex, pi, opencode…). Logs, metrics and the admin API report this instead of
 	// the raw client User-Agent, because a tenant fronting several clients must be
 	// identifiable as the harness the relay whitelists.
-	Harness      string            `json:"harness"`
-	ExtraHeaders map[string]string `json:"extra_headers"` // optional extra upstream headers
-	RPM          int               `json:"rpm"`           // requests per minute, 0 = unlimited
-	MaxInFlight  int               `json:"max_in_flight"`
+	Harness string `json:"harness"`
+	// StreamUpstream forwards a non-streaming client request as a streamed one and
+	// reassembles the reply. Some relays serve POST /v1/responses only when
+	// "stream": true and answer a non-stream request with a bare upstream_error,
+	// which reaches the client as a provider fault.
+	StreamUpstream bool              `json:"stream_upstream"`
+	ExtraHeaders   map[string]string `json:"extra_headers"` // optional extra upstream headers
+	RPM            int               `json:"rpm"`           // requests per minute, 0 = unlimited
+	MaxInFlight    int               `json:"max_in_flight"`
 	// UpstreamKeys is a credential pool: the first key is the primary and the
 	// rest are tried in order when one is dead, rate limited or billing-broken.
 	// UpstreamKey stays supported as the single-key form.
 	UpstreamKeys []string `json:"upstream_keys"`
+	// Models is an ordered fallback list for the model. The effective model
+	// (Model when set, otherwise the model the client asked for) is tried
+	// first; when the relay refuses it as unknown the next entry is tried in the
+	// same request. Empty keeps the single-model behaviour.
+	Models []string `json:"models"`
+	// ModelParkSeconds is how long a model the relay refused as unknown is
+	// skipped before it is tried again. Zero uses the 5 minute default.
+	ModelParkSeconds int `json:"model_park_seconds"`
+	// SessionAffinity pins a conversation to the credential that served it, so
+	// one session keeps one provider-side prompt cache instead of hopping
+	// credentials and splitting the cache. Nil means enabled.
+	SessionAffinity *bool `json:"session_affinity"`
+	// LoopGuardRequests, when above zero, refuses to send the same payload more
+	// than this many times inside LoopGuardWindowSeconds. XingChi counts
+	// identical repeats as a loop and refuses the request; stopping locally
+	// saves the account. Zero disables the guard.
+	LoopGuardRequests int `json:"loop_guard_requests"`
+	// LoopGuardWindowSeconds is the window for LoopGuardRequests. Zero uses 10s.
+	LoopGuardWindowSeconds int `json:"loop_guard_window_seconds"`
 	// KeyCooldownSeconds parks a failing key for this long before it is retried.
 	KeyCooldownSeconds int `json:"key_cooldown_seconds"`
 	// TransientRetryMax is how many extra attempts one request may make across
@@ -76,6 +100,58 @@ type Tenant struct {
 	// TransientBackoffMillis is the first retry delay; it doubles per attempt.
 	TransientBackoffMillis int `json:"transient_backoff_ms"`
 	Policy
+}
+
+// AffinityEnabled reports whether this tenant pins a session to one credential.
+// Nil means enabled: one conversation should keep one provider-side prompt cache.
+func (t *Tenant) AffinityEnabled() bool {
+	return t == nil || t.SessionAffinity == nil || *t.SessionAffinity
+}
+
+// ModelParkDuration is how long an unknown model is skipped before a retry.
+func (t *Tenant) ModelParkDuration() time.Duration {
+	if t != nil && t.ModelParkSeconds > 0 {
+		return time.Duration(t.ModelParkSeconds) * time.Second
+	}
+	return 5 * time.Minute
+}
+
+// LoopGuardWindow is the window in which identical requests are counted.
+func (t *Tenant) LoopGuardWindow() time.Duration {
+	if t != nil && t.LoopGuardWindowSeconds > 0 {
+		return time.Duration(t.LoopGuardWindowSeconds) * time.Second
+	}
+	return 10 * time.Second
+}
+
+// ModelChain returns the ordered models to try for a request. A tenant Model
+// pin wins over the requested name, then Models supplies the fallbacks.
+func (t *Tenant) ModelChain(requested string) []string {
+	first := strings.TrimSpace(requested)
+	if t != nil && strings.TrimSpace(t.Model) != "" {
+		first = strings.TrimSpace(t.Model)
+	}
+	capacity := 1
+	if t != nil {
+		capacity += len(t.Models)
+	}
+	chain := make([]string, 0, capacity)
+	seen := map[string]bool{}
+	add := func(m string) {
+		m = strings.TrimSpace(m)
+		if m == "" || seen[m] {
+			return
+		}
+		seen[m] = true
+		chain = append(chain, m)
+	}
+	add(first)
+	if t != nil {
+		for _, m := range t.Models {
+			add(m)
+		}
+	}
+	return chain
 }
 
 // File is the on-disk configuration.
@@ -254,6 +330,7 @@ func Load(path string) (*Config, error) {
 		}
 		tenant.UpstreamKey = expand(tenant.UpstreamKey)
 		tenant.Upstream = strings.TrimRight(expand(tenant.Upstream), "/")
+		tenant.Models = normalizeModelList(tenant.Models)
 		// Build the credential pool: upstream_keys when present, else the single
 		// upstream_key. Duplicates and empty entries are dropped so a failover
 		// attempt never retries the same credential twice.
@@ -334,4 +411,20 @@ func (c *Config) Lookup(token string) (*Tenant, bool) {
 		}
 	}
 	return found, found != nil
+}
+
+// normalizeModelList trims, drops empties and removes duplicates from a model
+// fallback list while preserving its order.
+func normalizeModelList(models []string) []string {
+	out := make([]string, 0, len(models))
+	seen := map[string]bool{}
+	for _, m := range models {
+		m = strings.TrimSpace(m)
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		out = append(out, m)
+	}
+	return out
 }

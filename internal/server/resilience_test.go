@@ -160,11 +160,11 @@ func TestLowCachePauseParksTheKey(t *testing.T) {
 func TestAnthropicMessagesAreTranslated(t *testing.T) {
 	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"resp_7","model":"gpt-6.3-astra","status":"completed",
+		_, _ = w.Write([]byte(`{"id":"resp_7","model":"alt-model","status":"completed",
 			"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi there"}]}],
 			"usage":{"input_tokens":11,"output_tokens":3}}`))
 	}, 0, func(cfg *config.Config) {
-		cfg.Tenants[0].Model = "gpt-6.3-astra"
+		cfg.Tenants[0].Model = "alt-model"
 	})
 
 	resp := rig.post(t, "/v1/messages", map[string]any{
@@ -190,7 +190,7 @@ func TestAnthropicMessagesAreTranslated(t *testing.T) {
 	if _, ok := upstream["input"].([]any); !ok {
 		t.Fatalf("upstream body is not a Responses request: %v", upstream)
 	}
-	if upstream["model"] != "gpt-6.3-astra" {
+	if upstream["model"] != "alt-model" {
 		t.Fatalf("tenant model override not applied: %v", upstream["model"])
 	}
 	if upstream["instructions"] != "be brief" {
@@ -250,7 +250,7 @@ func TestAnthropicStreamIsRewritten(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		events := []string{
 			`event: response.created
-data: {"type":"response.created","response":{"id":"resp_9","model":"gpt-6.3-astra","usage":{"input_tokens":7}}}`,
+data: {"type":"response.created","response":{"id":"resp_9","model":"alt-model","usage":{"input_tokens":7}}}`,
 			`event: response.output_text.delta
 data: {"type":"response.output_text.delta","delta":"ok"}`,
 			`event: response.output_item.added
@@ -262,7 +262,7 @@ data: {"type":"response.completed","response":{"status":"completed","usage":{"ou
 			``,
 		}
 		_, _ = w.Write([]byte(strings.Join(events, "\n\n")))
-	}, 0, func(cfg *config.Config) { cfg.Tenants[0].Model = "gpt-6.3-astra" })
+	}, 0, func(cfg *config.Config) { cfg.Tenants[0].Model = "alt-model" })
 
 	resp := rig.post(t, "/v1/messages", map[string]any{
 		"model": "claude-sonnet-4-5", "max_tokens": 512, "stream": true,
@@ -387,7 +387,7 @@ func TestLoopDetectionIsNeverRetried(t *testing.T) {
 // list, and the shield must not touch a reasoning field it forwards. Both are
 // pinned here: the advertised list, and the untouched body.
 func TestModelsAdvertiseThinkingLevels(t *testing.T) {
-	raw := []byte(`{"object":"list","data":[{"id":"gpt-6.3-astra","object":"model"}]}`)
+	raw := []byte(`{"object":"list","data":[{"id":"alt-model","object":"model"}]}`)
 	tenant := &config.Tenant{Policy: config.Policy{ContextLength: 1050000}}
 	out := advertiseContextLength(raw, tenant.ContextLength, thinkingLevelsFor(tenant))
 	var doc map[string]any
@@ -409,7 +409,7 @@ func TestModelsAdvertiseThinkingLevels(t *testing.T) {
 
 func TestNormalizeKeepsReasoningField(t *testing.T) {
 	body := map[string]any{
-		"model":     "gpt-6.3-astra",
+		"model":     "alt-model",
 		"input":     []any{map[string]any{"type": "message", "role": "user", "content": "hi"}},
 		"reasoning": map[string]any{"effort": "max", "summary": "auto"},
 	}

@@ -53,6 +53,21 @@ type keyPool struct {
 	keys   []string
 	health *healthBook
 	cursor int
+	// affinity pins a conversation to the credential that last served it. A
+	// provider prompt cache lives per account/credential, so rotating keys inside
+	// one session splits the cache and lowers the hit rate that keeps the account
+	// out of the low-cache pause. The map is bounded and entries expire.
+	affinity map[string]affinityEntry
+}
+
+const (
+	affinityTTL = time.Hour
+	affinityMax = 4096
+)
+
+type affinityEntry struct {
+	key     string
+	expires time.Time
 }
 
 func newKeyPool(keys []string) *keyPool {
@@ -81,6 +96,14 @@ func fingerprint(key string) string {
 // at a moving cursor so healthy keys share the load instead of always using the
 // first one.
 func (p *keyPool) order(now time.Time) []string {
+	return p.orderFor("", now)
+}
+
+// orderFor is order with session affinity: when affinity names a conversation
+// whose credential is still healthy, that credential goes first so the
+// provider-side prompt cache for the conversation keeps hitting. A parked or
+// missing credential falls back to normal rotation.
+func (p *keyPool) orderFor(affinity string, now time.Time) []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.keys) == 0 {
@@ -92,14 +115,74 @@ func (p *keyPool) order(now time.Time) []string {
 	parked := make([]string, 0, len(p.keys))
 	for i := 0; i < len(p.keys); i++ {
 		key := p.keys[(start+i)%len(p.keys)]
-		st := p.health.get(key)
-		if st != nil && !st.deadUntil.IsZero() && now.Before(st.deadUntil) {
+		if p.health.parked(key, now) {
 			parked = append(parked, key)
 			continue
 		}
 		healthy = append(healthy, key)
 	}
+	if affinity != "" && len(healthy) > 1 {
+		if entry, ok := p.affinity[affinity]; ok && now.Before(entry.expires) {
+			for i, key := range healthy {
+				if key == entry.key {
+					copy(healthy[1:i+1], healthy[0:i])
+					healthy[0] = key
+					break
+				}
+			}
+		}
+	}
 	return append(healthy, parked...)
+}
+
+// remember pins affinity to the credential that just served a request. The map
+// stays bounded: expired entries are dropped first, then the oldest arbitrary
+// entry if it is still full (map iteration order is random, which is fine for
+// an eviction cache whose entries all have the same TTL).
+func (p *keyPool) remember(affinity, key string, now time.Time) {
+	if affinity == "" || key == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.affinity == nil {
+		p.affinity = map[string]affinityEntry{}
+	}
+	if len(p.affinity) >= affinityMax {
+		for k, e := range p.affinity {
+			if !now.Before(e.expires) {
+				delete(p.affinity, k)
+			}
+		}
+		if len(p.affinity) >= affinityMax {
+			for k := range p.affinity {
+				delete(p.affinity, k)
+				break
+			}
+		}
+	}
+	p.affinity[affinity] = affinityEntry{key: key, expires: now.Add(affinityTTL)}
+}
+
+// stickyKey reports the credential currently pinned for affinity, for tests and
+// diagnostics.
+func (p *keyPool) stickyKey(affinity string, now time.Time) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry, ok := p.affinity[affinity]
+	if !ok || !now.Before(entry.expires) {
+		return ""
+	}
+	return entry.key
+}
+
+// parked reports whether the credential is inside its cooldown window. It takes
+// the health lock so health reads never race with ok/fail from another request.
+func (b *healthBook) parked(key string, now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := b.state[key]
+	return st != nil && !st.deadUntil.IsZero() && now.Before(st.deadUntil)
 }
 
 // ok clears a key's parked state after a usable reply.
@@ -142,19 +225,24 @@ func (p *keyPool) snapshot(now time.Time) []keyHealth {
 	defer p.mu.Unlock()
 	out := make([]keyHealth, 0, len(p.keys))
 	for _, k := range p.keys {
-		st := p.health.get(k)
-		h := keyHealth{Fingerprint: fingerprint(k), Healthy: true}
-		if st != nil {
-			h.Fails, h.OK = st.fails, st.ok
-			if !st.deadUntil.IsZero() && now.Before(st.deadUntil) {
-				h.Healthy = false
-				h.ParkedForMS = st.deadUntil.Sub(now).Milliseconds()
-				h.Reason = st.reason
-			}
-		}
-		out = append(out, h)
+		out = append(out, p.health.snapshotOne(k, now))
 	}
 	return out
+}
+
+func (b *healthBook) snapshotOne(key string, now time.Time) keyHealth {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := keyHealth{Fingerprint: fingerprint(key), Healthy: true}
+	if st := b.state[key]; st != nil {
+		h.Fails, h.OK = st.fails, st.ok
+		if !st.deadUntil.IsZero() && now.Before(st.deadUntil) {
+			h.Healthy = false
+			h.ParkedForMS = st.deadUntil.Sub(now).Milliseconds()
+			h.Reason = st.reason
+		}
+	}
+	return h
 }
 
 // poolFor returns the pool of a tenant, creating it on first use so a hot
@@ -171,11 +259,28 @@ func (s *Server) poolFor(tenant *config.Tenant) *keyPool {
 		// key form; the pool still has to work for them.
 		keys = []string{tenant.UpstreamKey}
 	}
-	if pool, ok := s.pools[tenant.Name]; ok && len(pool.keys) == len(keys) {
-		// Same key count: reuse the live health state across reloads.
+	if pool, ok := s.pools[tenant.Name]; ok && sameKeys(pool.keys, keys) {
+		// Same credentials: reuse the live health state across reloads. Comparing
+		// only the count kept stale keys alive when a reload swapped a key for
+		// another one of the same count.
 		return pool
 	}
 	pool := newKeyPool(keys).withHealth(s.health)
 	s.pools[tenant.Name] = pool
 	return pool
+}
+
+// sameKeys reports whether two credential lists hold the same keys in the same
+// order. Pools are rebuilt when a reload changes the list, while the shared
+// health book keeps per-credential state.
+func sameKeys(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
