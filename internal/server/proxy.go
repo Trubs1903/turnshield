@@ -13,6 +13,7 @@ import (
 
 	"github.com/local/turnshield/internal/anthropic"
 	"github.com/local/turnshield/internal/config"
+	"github.com/local/turnshield/internal/redact"
 	"github.com/local/turnshield/internal/turns"
 	"github.com/local/turnshield/internal/usage"
 )
@@ -38,6 +39,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	transcriptChars, lossless, cacheKeySet := 0, false, false
 	keptTurns := 0
 	modelUsed := ""
+	secretsRedacted := 0
 
 	defer func() {
 		// "errors" means real failures, not probe noise: upstream 404s come from
@@ -69,6 +71,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			"status", status, "turns_before", before, "turns_after", after,
 			"folded_turns", folded, "retried", retried,
 			"transcript_chars", transcriptChars, "lossless", lossless, "cache_key_set", cacheKeySet,
+			"secrets_redacted", secretsRedacted,
 			"duration_ms", time.Since(started).Milliseconds(),
 			"prep_ms", prepMs, "upstream_ms", upstreamMs, "ttfb_ms", ttfbMs,
 		)
@@ -258,6 +261,15 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// The effective model is tried first, then the tenant's fallback chain. A
 	// model the relay refuses as unknown is parked for a window so the next
 	// request goes straight to the fallback instead of paying the 404 again.
+	var redactor *redact.Redactor
+	if tenant.RedactSecrets {
+		redactor = redact.New()
+		body = redactor.RedactValue(body).(map[string]any)
+		secretsRedacted = redactor.Count()
+		if secretsRedacted > 0 {
+			s.metrics.Counter("turnshield_secrets_redacted_total", map[string]string{"tenant": tenant.Name}).Add(int64(secretsRedacted))
+		}
+	}
 	requestedModel, _ := body["model"].(string)
 	chain := s.modelChainFor(tenant, requestedModel, time.Now())
 	if len(chain) == 0 {
@@ -398,6 +410,17 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(errPrefix), origBody), Closer: origBody}
 		}
 	}
+	if redactor != nil && redactor.Count() > 0 && resp.StatusCode < 400 {
+		// Put the real secrets back before the client sees the reply. Error
+		// bodies stay scrubbed so a secret echoed by the relay never lands in
+		// logs or the client error path.
+		orig := resp.Body
+		if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+			resp.Body = restoringReadCloser{Reader: redact.NewSSERestoringReader(orig, redactor), Closer: orig}
+		} else {
+			resp.Body = restoringReadCloser{Reader: redact.NewRestoringReader(orig, redactor), Closer: orig}
+		}
+	}
 	defer func() {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
@@ -433,6 +456,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			if lastErr == nil {
 				copyUpstreamHeaders(w.Header(), resp.Header)
 				setShieldHeaders(w, before, after, folded, keptTurns, transcriptChars, lossless, retried, modelUsed)
+				if secretsRedacted > 0 {
+					w.Header().Set("X-TurnShield-Redacted", strconv.Itoa(secretsRedacted))
+				}
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("X-TurnShield-StreamUpstream", "1")
 				w.WriteHeader(status)
@@ -479,6 +505,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	copyUpstreamHeaders(w.Header(), resp.Header)
 	setShieldHeaders(w, before, after, folded, keptTurns, transcriptChars, lossless, retried, modelUsed)
+	if secretsRedacted > 0 {
+		w.Header().Set("X-TurnShield-Redacted", strconv.Itoa(secretsRedacted))
+	}
 	w.WriteHeader(status)
 
 	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
@@ -726,6 +755,13 @@ func (s *Server) checkCacheQuality(tenant *config.Tenant, tstats *tenantStats) {
 // multiReadCloser replays a buffered prefix before the rest of a response body,
 // so peeking at a 404 does not truncate a body the client is meant to receive.
 type multiReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+// restoringReadCloser lets a placeholder-restoring reader own the wrapped
+// upstream body while keeping its Close method.
+type restoringReadCloser struct {
 	io.Reader
 	io.Closer
 }

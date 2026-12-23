@@ -66,6 +66,17 @@ func TestLookupIsConstantTimeSafe(t *testing.T) {
 	}
 }
 
+func TestRedactSecretsConfigField(t *testing.T) {
+	cfg, err := Load(write(t, `{"upstream":"http://example.test/v1","tenants":[
+	  {"name":"a","keys":["k"],"upstream_key":"x","redact_secrets":true}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Tenants[0].RedactSecrets {
+		t.Fatal("redact_secrets must load")
+	}
+}
+
 func TestDefaultUserAgentIsEmpty(t *testing.T) {
 	cfg, err := Load(write(t, `{"upstream":"http://example.test/v1","tenants":[
 	  {"name":"a","keys":["k"],"upstream_key":"x"}]}`))

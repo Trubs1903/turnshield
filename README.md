@@ -315,6 +315,7 @@ Unknown keys are rejected at load time so typos fail fast instead of silently de
 | `models[]` | array | empty | ordered fallback models tried when the relay refuses the requested model as unknown |
 | `model_park_seconds` | int | `300` | how long a refused model is skipped before it is tried again |
 | `stream_upstream` | bool | `false` | serve a non-streaming client by streaming upstream and reassembling |
+| `redact_secrets` | bool | `false` | replace API keys, tokens, private keys and password assignments with `[[TS_SECRET_n]]` placeholders before they leave the shield, then restore them in the reply; best effort, the rest of the prompt is still visible upstream |
 | `session_affinity` | bool | `true` | pin a conversation to the credential that served it (one prompt cache per session) |
 | `loop_guard_requests` | int | `0` | refuse the same payload after this many repeats in the window; `0` disables |
 | `loop_guard_window_seconds` | int | `10` | window for `loop_guard_requests` |
@@ -368,6 +369,7 @@ Unknown keys are rejected at load time so typos fail fast instead of silently de
 | `turnshield_folded_turns_total` | counter | `tenant` |
 | `turnshield_transcript_chars_total` | counter | `tenant` |
 | `turnshield_retries_total` | counter | `tenant` |
+| `turnshield_secrets_redacted_total` | counter | `tenant` |
 | `turnshield_transient_retries_total` | counter | `tenant`, `reason` |
 | `turnshield_model_failover_total` | counter | `tenant` |
 | `turnshield_upstream_errors_total` | counter | `tenant`, `class` |

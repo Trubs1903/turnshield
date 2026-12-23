@@ -65,10 +65,15 @@ type Tenant struct {
 	// reassembles the reply. Some relays serve POST /v1/responses only when
 	// "stream": true and answer a non-stream request with a bare upstream_error,
 	// which reaches the client as a provider fault.
-	StreamUpstream bool              `json:"stream_upstream"`
-	ExtraHeaders   map[string]string `json:"extra_headers"` // optional extra upstream headers
-	RPM            int               `json:"rpm"`           // requests per minute, 0 = unlimited
-	MaxInFlight    int               `json:"max_in_flight"`
+	StreamUpstream bool `json:"stream_upstream"`
+	// RedactSecrets replaces credential-shaped strings (API keys, tokens,
+	// private keys, password assignments) with local placeholders before the
+	// request leaves the shield, then restores them in the response. Best effort:
+	// the rest of the prompt is still visible to the provider.
+	RedactSecrets bool              `json:"redact_secrets"`
+	ExtraHeaders  map[string]string `json:"extra_headers"` // optional extra upstream headers
+	RPM           int               `json:"rpm"`           // requests per minute, 0 = unlimited
+	MaxInFlight   int               `json:"max_in_flight"`
 	// UpstreamKeys is a credential pool: the first key is the primary and the
 	// rest are tried in order when one is dead, rate limited or billing-broken.
 	// UpstreamKey stays supported as the single-key form.
