@@ -315,7 +315,7 @@ Unknown keys are rejected at load time so typos fail fast instead of silently de
 | `models[]` | array | empty | ordered fallback models tried when the relay refuses the requested model as unknown |
 | `model_park_seconds` | int | `300` | how long a refused model is skipped before it is tried again |
 | `stream_upstream` | bool | `false` | serve a non-streaming client by streaming upstream and reassembling |
-| `redact_secrets` | bool | `false` | replace API keys, tokens, private keys, password assignments and arbitrary random-looking tokens (any prefix, mixed letters/digits or long hex) with `[[TS_SECRET_n]]` placeholders before they leave the shield, then restore them in the reply; best effort, the rest of the prompt is still visible upstream |
+| `redact_secrets` | bool | `false` | replace API keys, tokens, private keys, password assignments and arbitrary random-looking tokens (any prefix, mixed letters/digits or long hex) with `[[TS_SECRET_n]]` placeholders before they leave the shield, then restore them in the reply; best effort, the rest of the prompt is still visible upstream. A top-level `redact_secrets` boolean overrides every tenant when set |
 | `redact_patterns[]` | array | `[]` | extra Go regular expressions applied when `redact_secrets` is on; every match becomes a placeholder and is restored in the reply, so keys with any format can be hidden regardless of their prefix; invalid or empty patterns fail config load |
 | `session_affinity` | bool | `true` | pin a conversation to the credential that served it (one prompt cache per session) |
 | `loop_guard_requests` | int | `0` | refuse the same payload after this many repeats in the window; `0` disables |
@@ -335,13 +335,15 @@ Unknown keys are rejected at load time so typos fail fast instead of silently de
 
 ### Optional Rust TLS transport sidecar
 
-For upstream connections whose TLS/HTTP fingerprint must follow the Rust stack
-used by Codex CLI, set top-level `"upstream_transport": "http://127.0.0.1:8790"`
-and run `./ts-transport --listen 127.0.0.1:8790` (built with `make transport`).
+For upstream connections whose TLS fingerprint must follow the Rust/OpenSSL
+stack used by Codex CLI, set top-level
+`"upstream_transport": "http://127.0.0.1:8790"` and run
+`./ts-transport --listen 127.0.0.1:8790` (built with `make transport`). The
+sidecar uses vendored OpenSSL through `native-tls` without ALPN/HTTP2, matching
+the observed Codex JA3 fingerprint; it streams the reply back over HTTP/1.1.
 TurnShield keeps all authentication, turn counting, folding, cache, redaction,
-retry and accounting logic in Go; it only sends the final request to the sidecar,
-which opens the outbound TLS/HTTP2 connection and streams the reply back. If the
-sidecar is unreachable, Go falls back to the direct transport.
+retry and accounting logic in Go; it only sends the final request to the sidecar.
+If the sidecar is unreachable, Go falls back to the direct transport.
 
 ## 9. Endpoints, headers, metrics
 
