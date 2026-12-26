@@ -1,6 +1,8 @@
 # build output
 /turnshield
+/ts-transport
 /dist/
+cmd/ts-transport/target/
 
 # real configuration and secrets — never commit these
 config.json

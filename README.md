@@ -118,25 +118,25 @@ This matches the accounting these gateways use, so the shield's number is the nu
 When a request would carry `hard` turns, TurnShield rewrites **older** turns into a verbatim transcript carried as ordinary user text:
 
 ```
-[turn-shield] Verbatim transcript of earlier turns. Nothing was summarised or truncated:
-every assistant message, tool call and tool result below is the original content.
+Earlier conversation:
 
-<<<turn 1>>>
 user: fix the failing build
 assistant: checking the package first
 call bash({"cmd":"go build ./..."})
 result [call_1]: <the complete original output, every byte>
-
-<<<turn 2>>>
 …
 ```
+
+The folded item uses the ordinary Codex CLI shape
+(`type:"message"`, `role:"user"`, `content:[{type:"input_text", …}]`) with no
+gateway-specific marker.
 
 Guarantees:
 
 | Property | Detail |
 |---|---|
 | **No summarisation** | the text is the original content, not generated |
-| **No truncation** | a 100 KB tool result stays 100 KB; splitting happens only *between* items, never inside one |
+| **No truncation** | a 100 KB tool result stays 100 KB; one folded item never cuts a message, call or result |
 | **No duplication** | a previous transcript is reused verbatim, so repeated folds neither nest nor duplicate |
 | **Tool results preserved** | call arguments and outputs are rendered in order |
 | **Images preserved** | `input_image` / `image_url` parts are carried as real content parts |
@@ -144,7 +144,7 @@ Guarantees:
 | **Recent window stays typed** | the last `keep_turns` counted turns keep real tool-call structure |
 | **Zero model calls** | pure JSON rewriting: no extra cost, no extra latency |
 
-The only thing that changes is the **shape** of old turns: they arrive as text instead of typed tool blocks. The content is complete; the transcript is explicitly labelled so the model reads it as history rather than as a new instruction.
+The only thing that changes is the **shape** of old turns: they arrive as ordinary user text instead of typed tool blocks. The content is complete and the preamble reads as conversation history rather than a gateway annotation.
 
 Measured proof (real provider):
 
@@ -304,7 +304,7 @@ Unknown keys are rejected at load time so typos fail fast instead of silently de
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `name` | string | — (required) | label used in metrics, logs and admin |
-| `keys[]` | array | — (required) | client bearer tokens; supports `${ENV}` |
+| `keys[]` | array | — | client bearer tokens; supports `${ENV}`. Optional when the client presents the configured upstream key directly (`upstream_key`); TurnShield recognizes either identity |
 | `upstream_key` | string | — (required) | real provider key; supports `${ENV}` |
 | `user_agent` | string | empty | empty = forward the client's own User-Agent; set it only to the identity of the client you actually run |
 | `rpm` | int | `0` | requests per minute, `0` = unlimited |
@@ -315,7 +315,8 @@ Unknown keys are rejected at load time so typos fail fast instead of silently de
 | `models[]` | array | empty | ordered fallback models tried when the relay refuses the requested model as unknown |
 | `model_park_seconds` | int | `300` | how long a refused model is skipped before it is tried again |
 | `stream_upstream` | bool | `false` | serve a non-streaming client by streaming upstream and reassembling |
-| `redact_secrets` | bool | `false` | replace API keys, tokens, private keys and password assignments with `[[TS_SECRET_n]]` placeholders before they leave the shield, then restore them in the reply; best effort, the rest of the prompt is still visible upstream |
+| `redact_secrets` | bool | `false` | replace API keys, tokens, private keys, password assignments and arbitrary random-looking tokens (any prefix, mixed letters/digits or long hex) with `[[TS_SECRET_n]]` placeholders before they leave the shield, then restore them in the reply; best effort, the rest of the prompt is still visible upstream |
+| `redact_patterns[]` | array | `[]` | extra Go regular expressions applied when `redact_secrets` is on; every match becomes a placeholder and is restored in the reply, so keys with any format can be hidden regardless of their prefix; invalid or empty patterns fail config load |
 | `session_affinity` | bool | `true` | pin a conversation to the credential that served it (one prompt cache per session) |
 | `loop_guard_requests` | int | `0` | refuse the same payload after this many repeats in the window; `0` disables |
 | `loop_guard_window_seconds` | int | `10` | window for `loop_guard_requests` |
@@ -331,6 +332,16 @@ Unknown keys are rejected at load time so typos fail fast instead of silently de
 | context-focused workloads (large files in prompt) | set `max_input_tokens` (e.g. `260000`) |
 
 ---
+
+### Optional Rust TLS transport sidecar
+
+For upstream connections whose TLS/HTTP fingerprint must follow the Rust stack
+used by Codex CLI, set top-level `"upstream_transport": "http://127.0.0.1:8790"`
+and run `./ts-transport --listen 127.0.0.1:8790` (built with `make transport`).
+TurnShield keeps all authentication, turn counting, folding, cache, redaction,
+retry and accounting logic in Go; it only sends the final request to the sidecar,
+which opens the outbound TLS/HTTP2 connection and streams the reply back. If the
+sidecar is unreachable, Go falls back to the direct transport.
 
 ## 9. Endpoints, headers, metrics
 
@@ -630,9 +641,10 @@ The kept window is bounded by the user-message target as well, because folding t
 
 ## 20. Credential pools and failover
 
-`upstream_keys` is a credential pool for one tenant. The first key is primary,
-the rest are tried in order when one fails. A key is **parked** for a cooldown
-window on:
+`upstream_keys` is a credential pool for one tenant. The first key is primary
+and stays primary between requests; the rest are tried only when it fails.
+Proactive rotation across healthy keys is intentionally not done, because
+providers flag multi-key rotation. A key is **parked** for a cooldown window on:
 
 | Fault | Parked for |
 |---|---|
@@ -646,8 +658,8 @@ Credential health is tracked per **credential**, not per tenant: two tenants tha
 share a key always agree about it, so a fault seen by one is never ignored by the
 other.
 
-A parked key is skipped, not deleted: it returns to the rotation when the window
-ends. Requests are retried with exponential backoff and jitter, bounded by
+A parked key is skipped, not deleted: it returns to configured order when the
+window ends. Requests are retried with exponential backoff and jitter, bounded by
 `transient_retry_max`. Every decision is exported:
 
 ```text
@@ -669,8 +681,9 @@ This relay pauses an account whose prompt-cache hit rate falls under **55%**
 (`429 openai_low_cache_paused`), so cache behaviour is a production concern, not
 an optimisation. The shield therefore:
 
-- forwards the client's `session_id`, `x-client-request-id`, `originator` and
-  `openai-beta` headers (they drive provider-side cache affinity);
+- forwards the client's `session_id`/`session-id`, `x-client-request-id`,
+  `originator`, `x-codex-*` and `openai-beta` headers (they drive provider-side
+  cache affinity);
 - keeps the request body untouched when no fold is needed;
 - warns, at most every five minutes per tenant, when the running hit rate drops
   under the provider's own threshold.
@@ -850,7 +863,8 @@ registers the primary model and any fallback list in the tenant config.
 |---|---|
 | model fallback | the effective model (`model` pin or the client's choice) is tried first; on `404 model_not_found` / `not supported by any configured account` the shield tries the next model in `models` inside the same request |
 | model parking | a refused model is skipped for `model_park_seconds` (default 300) so the next request goes straight to the fallback instead of paying the 404 again; the entry is cleared on success |
-| session affinity | a conversation (`prompt_cache_key`, then `session_id`, then `x-client-request-id`) is pinned to the credential that served it, so one session keeps one provider-side prompt cache instead of splitting it across a rotating pool; a parked credential falls back to normal rotation |
+| session affinity | a conversation (`prompt_cache_key`, then `session_id`/`session-id`, then `x-client-request-id`, then `x-codex-window-id`) is pinned to the credential that served it, so one session keeps one provider-side prompt cache instead of splitting it across a rotating pool; a parked credential falls back to configured order |
+| official Codex shape | requests detected as official Codex keep their original body fields and headers; TurnShield does not add synthetic session headers or normalize them |
 | local loop guard | opt-in (`loop_guard_requests > 0`): the same payload repeated more than the threshold inside the window is refused locally with `429 local_loop_guard` and `Retry-After`, instead of tripping the relay's own loop detector |
 | user-message refusal | a `400` refusal for too many user messages triggers a deeper re-encode bounded by `user_target` (not only by turns) and one retry |
 | stream reassembly retry | when a non-streaming client is served through `stream_upstream`, a stream that ends before its terminal event is retried once (with a `metadata.turnshield_retry` marker) before any byte is written to the client |

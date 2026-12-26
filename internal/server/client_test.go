@@ -31,3 +31,11 @@ func TestDetectClientVersion(t *testing.T) {
 		t.Fatalf("unrecognised UA should fall back to other, got %s", f)
 	}
 }
+
+func TestDetectsCodexExecAndTuiVariants(t *testing.T) {
+	for _, ua := range []string{"codex_exec/0.180.0", "codex-tui/0.180.0"} {
+		if got, ver := detectClient(ua, "", "/v1/responses", false); got != "codex" || ver != "0.180.0" {
+			t.Fatalf("detectClient(%q) = %q %q, want codex 0.180.0", ua, got, ver)
+		}
+	}
+}

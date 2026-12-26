@@ -70,10 +70,15 @@ type Tenant struct {
 	// private keys, password assignments) with local placeholders before the
 	// request leaves the shield, then restores them in the response. Best effort:
 	// the rest of the prompt is still visible to the provider.
-	RedactSecrets bool              `json:"redact_secrets"`
-	ExtraHeaders  map[string]string `json:"extra_headers"` // optional extra upstream headers
-	RPM           int               `json:"rpm"`           // requests per minute, 0 = unlimited
-	MaxInFlight   int               `json:"max_in_flight"`
+	RedactSecrets bool `json:"redact_secrets"`
+	// RedactPatterns adds Go regular expressions to redact_secrets. Every match
+	// is replaced by a placeholder on the way out and restored in the reply, so
+	// keys with an arbitrary format can be hidden without relying on the
+	// built-in secret patterns. Patterns are compiled and validated at load.
+	RedactPatterns []string          `json:"redact_patterns"`
+	ExtraHeaders   map[string]string `json:"extra_headers"` // optional extra upstream headers
+	RPM            int               `json:"rpm"`           // requests per minute, 0 = unlimited
+	MaxInFlight    int               `json:"max_in_flight"`
 	// UpstreamKeys is a credential pool: the first key is the primary and the
 	// rest are tried in order when one is dead, rate limited or billing-broken.
 	// UpstreamKey stays supported as the single-key form.
@@ -163,6 +168,10 @@ func (t *Tenant) ModelChain(requested string) []string {
 type File struct {
 	Listen   string `json:"listen"`
 	Upstream string `json:"upstream"`
+	// UpstreamTransport optionally points at a local Rust transport sidecar
+	// (for example http://127.0.0.1:8790). TurnShield still performs all request
+	// logic in Go; the sidecar only opens the outbound TLS connection.
+	UpstreamTransport string `json:"upstream_transport"`
 	// UpstreamTimeout caps a single upstream exchange (connect + headers + body).
 	UpstreamTimeout string `json:"upstream_timeout"`
 	AdminToken      string `json:"admin_token"`
@@ -174,15 +183,19 @@ type File struct {
 	FirstByteTimeoutSeconds int `json:"first_byte_timeout_seconds"`
 	// StreamIdleTimeoutSeconds aborts a streamed response that stops sending bytes
 	// for this long, so a stalled provider cannot hold a client for minutes.
-	StreamIdleTimeoutSeconds int      `json:"stream_idle_timeout_seconds"`
-	Defaults                 Policy   `json:"defaults"`
-	Tenants                  []Tenant `json:"tenants"`
+	StreamIdleTimeoutSeconds int `json:"stream_idle_timeout_seconds"`
+	// RedactSecrets is an optional global override for every tenant. Nil keeps
+	// the per-tenant redact_secrets flags; true/false applies to all tenants.
+	RedactSecrets *bool    `json:"redact_secrets"`
+	Defaults      Policy   `json:"defaults"`
+	Tenants       []Tenant `json:"tenants"`
 }
 
 // Config is the validated runtime configuration.
 type Config struct {
 	Listen                   string
 	Upstream                 string
+	UpstreamTransport        string
 	UpstreamTimeout          time.Duration
 	AdminToken               string
 	ProbeCacheSeconds        int
@@ -294,6 +307,7 @@ func Load(path string) (*Config, error) {
 	cfg := &Config{
 		Listen:                   file.Listen,
 		Upstream:                 strings.TrimRight(expand(file.Upstream), "/"),
+		UpstreamTransport:        strings.TrimRight(expand(file.UpstreamTransport), "/"),
 		AdminToken:               expand(file.AdminToken),
 		ProbeCacheSeconds:        file.ProbeCacheSeconds,
 		FirstByteTimeoutSeconds:  file.FirstByteTimeoutSeconds,
@@ -330,9 +344,9 @@ func Load(path string) (*Config, error) {
 		if tenant.Name == "" {
 			return nil, fmt.Errorf("tenant %d: name is required", i)
 		}
-		if len(tenant.Keys) == 0 {
-			return nil, fmt.Errorf("tenant %q: at least one key is required", tenant.Name)
-		}
+		// keys[] is optional: a client may present the real upstream key directly
+		// (Codex CLI configured with the provider key), which Lookup resolves to
+		// this tenant. An upstream key is still required below.
 		tenant.UpstreamKey = expand(tenant.UpstreamKey)
 		tenant.Upstream = strings.TrimRight(expand(tenant.Upstream), "/")
 		tenant.Models = normalizeModelList(tenant.Models)
@@ -375,6 +389,17 @@ func Load(path string) (*Config, error) {
 		}
 		// Empty user_agent means: forward the client's own User-Agent unchanged.
 		// TurnShield never invents a third-party client identity by default.
+		for index, pattern := range tenant.RedactPatterns {
+			if strings.TrimSpace(pattern) == "" {
+				return nil, fmt.Errorf("tenant %q: redact_patterns[%d] is empty", tenant.Name, index)
+			}
+			if _, err := regexp.Compile(pattern); err != nil {
+				return nil, fmt.Errorf("tenant %q: redact_patterns[%d]: %w", tenant.Name, index, err)
+			}
+		}
+		if file.RedactSecrets != nil {
+			tenant.RedactSecrets = *file.RedactSecrets
+		}
 		tenant.Policy.applyDefaults(cfg.Defaults)
 		for index, key := range tenant.Keys {
 			key = expand(key)
@@ -404,18 +429,57 @@ func ConstantTimeEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-// Lookup resolves a client bearer token to a tenant in constant time.
+// Lookup resolves a client bearer token to a tenant in constant time. A token
+// configured in keys[] always wins. Otherwise the real upstream key is accepted
+// so an official client can point at TurnShield with its provider key directly.
 func (c *Config) Lookup(token string) (*Tenant, bool) {
-	var found *Tenant
+	return c.LookupFor(token, "")
+}
+
+// LookupFor resolves a bearer token and, when one upstream key is shared by
+// several tenants, prefers the tenant whose configured harness matches the
+// detected client. This keeps Codex and Hermes on the same real provider key
+// from being mixed up.
+func (c *Config) LookupFor(token, clientFamily string) (*Tenant, bool) {
+	var clientHit *Tenant
+	var upstreamHits []*Tenant
 	for i := range c.Tenants {
-		for _, key := range c.Tenants[i].Keys {
+		t := &c.Tenants[i]
+		for _, key := range t.Keys {
 			// Compare every candidate so the work does not depend on which key hit.
-			if ConstantTimeEqual(expand(key), token) {
-				found = &c.Tenants[i]
+			if ConstantTimeEqual(expand(key), token) && clientHit == nil {
+				clientHit = t
+			}
+		}
+		candidates := make([]string, 0, len(t.UpstreamKeys)+1)
+		if t.UpstreamKey != "" {
+			candidates = append(candidates, t.UpstreamKey)
+		}
+		candidates = append(candidates, t.UpstreamKeys...)
+		matched := false
+		for _, key := range candidates {
+			if key != "" && ConstantTimeEqual(key, token) {
+				matched = true
+			}
+		}
+		if matched {
+			upstreamHits = append(upstreamHits, t)
+		}
+	}
+	if clientHit != nil {
+		return clientHit, true
+	}
+	if len(upstreamHits) == 0 {
+		return nil, false
+	}
+	if clientFamily != "" {
+		for _, t := range upstreamHits {
+			if strings.EqualFold(strings.TrimSpace(t.Harness), clientFamily) {
+				return t, true
 			}
 		}
 	}
-	return found, found != nil
+	return upstreamHits[0], true
 }
 
 // normalizeModelList trims, drops empties and removes duplicates from a model

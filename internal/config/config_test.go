@@ -77,6 +77,36 @@ func TestRedactSecretsConfigField(t *testing.T) {
 	}
 }
 
+func TestRedactPatternsConfigField(t *testing.T) {
+	cfg, err := Load(write(t, `{"upstream":"http://example.test/v1","tenants":[
+	  {"name":"a","keys":["k"],"upstream_key":"x","redact_secrets":true,"redact_patterns":["Yd6FrUCUKkk[A-Za-z0-9]+"]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Tenants[0].RedactPatterns) != 1 || cfg.Tenants[0].RedactPatterns[0] != `Yd6FrUCUKkk[A-Za-z0-9]+` {
+		t.Fatalf("redact_patterns = %v", cfg.Tenants[0].RedactPatterns)
+	}
+}
+
+func TestRedactPatternsInvalidRegex(t *testing.T) {
+	_, err := Load(write(t, `{"upstream":"http://example.test/v1","tenants":[
+	  {"name":"a","keys":["k"],"upstream_key":"x","redact_secrets":true,"redact_patterns":["("]}]}`))
+	if err == nil {
+		t.Fatal("expected invalid regex error")
+	}
+	if !strings.Contains(err.Error(), "redact_patterns[0]") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestRedactPatternsEmptyRejected(t *testing.T) {
+	_, err := Load(write(t, `{"upstream":"http://example.test/v1","tenants":[
+	  {"name":"a","keys":["k"],"upstream_key":"x","redact_secrets":true,"redact_patterns":["  "]}]}`))
+	if err == nil || !strings.Contains(err.Error(), "is empty") {
+		t.Fatalf("expected empty pattern error, got %v", err)
+	}
+}
+
 func TestDefaultUserAgentIsEmpty(t *testing.T) {
 	cfg, err := Load(write(t, `{"upstream":"http://example.test/v1","tenants":[
 	  {"name":"a","keys":["k"],"upstream_key":"x"}]}`))
@@ -136,5 +166,69 @@ func TestTenantModelChainAndNewFields(t *testing.T) {
 	var nilTenant *Tenant
 	if got := nilTenant.ModelChain("m"); len(got) != 1 || got[0] != "m" {
 		t.Fatalf("nil tenant chain = %v", got)
+	}
+}
+
+func TestLookupAcceptsConfiguredUpstreamKeyDirectly(t *testing.T) {
+	cfg, err := Load(write(t, `{"upstream":"http://example.test/v1","tenants":[
+	  {"name":"codex","keys":[],"upstream_key":"sk-provider-direct"}]}`))
+	if err != nil {
+		t.Fatalf("empty client keys with upstream key must load: %v", err)
+	}
+	if tenant, ok := cfg.Lookup("sk-provider-direct"); !ok || tenant.Name != "codex" {
+		t.Fatalf("direct upstream lookup failed: %v %v", tenant, ok)
+	}
+	if _, ok := cfg.Lookup("sk-provider-directX"); ok {
+		t.Fatal("near-miss upstream key must not match")
+	}
+}
+
+func TestLoadsUpstreamTransport(t *testing.T) {
+	cfg, err := Load(write(t, `{"upstream":"http://example.test/v1","upstream_transport":"http://127.0.0.1:8790/","tenants":[
+	  {"name":"a","upstream_key":"x"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.UpstreamTransport != "http://127.0.0.1:8790" {
+		t.Fatalf("upstream_transport = %q", cfg.UpstreamTransport)
+	}
+}
+
+func TestLookupForPrefersTenantHarnessWhenUpstreamKeyShared(t *testing.T) {
+	cfg, err := Load(write(t, `{"upstream":"http://example.test/v1","tenants":[
+	  {"name":"hermes","keys":[],"harness":"hermes","upstream_key":"sk-shared"},
+	  {"name":"codex","keys":[],"harness":"codex","upstream_key":"sk-shared"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := cfg.LookupFor("sk-shared", "codex"); !ok || got.Name != "codex" {
+		t.Fatalf("codex lookup = %v %v, want codex", got, ok)
+	}
+	if got, ok := cfg.LookupFor("sk-shared", "hermes"); !ok || got.Name != "hermes" {
+		t.Fatalf("hermes lookup = %v %v, want hermes", got, ok)
+	}
+}
+
+func TestGlobalRedactSecretsOverridesTenants(t *testing.T) {
+	off := `{"upstream":"http://example.test/v1","redact_secrets":false,"tenants":[
+	  {"name":"a","keys":["k"],"upstream_key":"x","redact_secrets":true},
+	  {"name":"b","keys":["k2"],"upstream_key":"y","redact_secrets":true}]}`
+	cfg, err := Load(write(t, off))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tenant := range cfg.Tenants {
+		if tenant.RedactSecrets {
+			t.Fatalf("global redact_secrets:false did not override tenant %s", tenant.Name)
+		}
+	}
+	on := `{"upstream":"http://example.test/v1","redact_secrets":true,"tenants":[
+	  {"name":"a","keys":["k"],"upstream_key":"x","redact_secrets":false}]}`
+	cfg, err = Load(write(t, on))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Tenants[0].RedactSecrets {
+		t.Fatal("global redact_secrets:true did not override tenant")
 	}
 }

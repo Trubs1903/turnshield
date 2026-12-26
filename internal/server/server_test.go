@@ -21,6 +21,7 @@ type testRig struct {
 	upstream *httptest.Server
 	seen     atomic.Int64
 	lastBody atomic.Value // map[string]any
+	lastPath atomic.Value // string
 }
 
 func newRig(t *testing.T, handler http.HandlerFunc, rpm int) *testRig {
@@ -35,6 +36,7 @@ func newRigWith(t *testing.T, handler http.HandlerFunc, rpm int, mutate func(*co
 		var body map[string]any
 		_ = json.Unmarshal(raw, &body)
 		rig.lastBody.Store(body)
+		rig.lastPath.Store(r.URL.Path)
 		rig.seen.Add(1)
 		handler(w, r)
 	}))
@@ -63,6 +65,68 @@ func newRigWith(t *testing.T, handler http.HandlerFunc, rpm int, mutate func(*co
 	rig.shield = httptest.NewServer(New(cfg, logger).Handler())
 	t.Cleanup(rig.shield.Close)
 	return rig
+}
+
+func TestOfficialCodexRequestKeepsWireShape(t *testing.T) {
+	var upstreamHeaders http.Header
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) {
+		upstreamHeaders = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"r","output":[]}`))
+	}, 0, func(cfg *config.Config) {
+		cfg.Tenants[0].Harness = "codex"
+		cfg.Tenants[0].UserAgent = ""
+	})
+	body := map[string]any{
+		"model":  "gpt-6.3-astra",
+		"stream": false,
+		"store":  false,
+		"input": []any{
+			map[string]any{"type": "message", "role": "developer", "content": []any{
+				map[string]any{"type": "input_text", "text": "rule one"},
+			}},
+			map[string]any{"type": "message", "role": "user", "content": []any{
+				map[string]any{"type": "input_text", "text": "go"},
+			}},
+		},
+		"prompt_cache_key": "01a2ac86-7459-72c2-96f8-7d59d3f8ee66",
+		"client_metadata":  map[string]any{"originator": "codex_exec"},
+	}
+	raw, _ := json.Marshal(body)
+	req, _ := http.NewRequest(http.MethodPost, rig.shield.URL+"/v1/responses", strings.NewReader(string(raw)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer shk_test")
+	req.Header.Set("User-Agent", "codex_exec/0.180.0 (Debian 13.0.0; x86_64) WindowsTerminal (codex_exec; 0.180.0)")
+	req.Header.Set("Originator", "codex_exec")
+	req.Header.Set("Session-Id", "01a2ac86-7459-72c2-96f8-7d59d3f8ee66")
+	req.Header.Set("X-Codex-Window-Id", "01a2ac86-7459-72c2-96f8-7d59d3f8ee66:0")
+	resp, err := rig.shield.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	upBody := rig.lastBody.Load().(map[string]any)
+	if _, exists := upBody["instructions"]; exists {
+		t.Fatal("official Codex developer messages must stay in input")
+	}
+	if n := len(upBody["input"].([]any)); n != 2 {
+		t.Fatalf("input length = %d, want 2", n)
+	}
+	if got := upstreamHeaders.Get("User-Agent"); !strings.HasPrefix(got, "codex_exec/0.180.0") {
+		t.Fatalf("upstream User-Agent = %q", got)
+	}
+	if got := upstreamHeaders.Get("Originator"); got != "codex_exec" {
+		t.Fatalf("upstream Originator = %q", got)
+	}
+	if _, exists := upstreamHeaders["X-Request-Id"]; exists {
+		t.Fatalf("synthetic X-Request-Id leaked upstream: %v", upstreamHeaders)
+	}
+	if got := upstreamHeaders.Get("Session_id"); got != "" {
+		t.Fatalf("synthetic session_id leaked upstream: %q", got)
+	}
 }
 
 func (r *testRig) post(t *testing.T, path string, body any, key string, stream bool) *http.Response {
@@ -441,5 +505,155 @@ func TestErrorCounterIgnoresProbeNoise(t *testing.T) {
 	rig.post(t, "/v1/responses", responsesBody(1, 1), "shk_test", false).Body.Close()
 	if got := errorsOf(); got != 1 {
 		t.Fatalf("500 must count as an error, got %v", got)
+	}
+}
+
+// Official Codex sessions identify themselves with the hyphenated Session-Id
+// header. It must feed credential affinity, otherwise a pool rotates keys in the
+// middle of one conversation.
+func TestAffinityUsesHyphenatedCodexSessionHeader(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	r.Header.Set("Session-Id", "01a2-codex-session")
+	if got := affinityID(r, map[string]any{}); got != "01a2-codex-session" {
+		t.Fatalf("affinityID = %q, want hyphenated Session-Id", got)
+	}
+}
+
+// An official Codex request must not receive synthetic TurnShield headers or
+// body rewrites; those are what make a clean client look like a local proxy.
+func TestOfficialCodexRequestKeepsBodyAndHeadersUntouched(t *testing.T) {
+	var upstreamHeaders http.Header
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) {
+		upstreamHeaders = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"r","output":[]}`))
+	}, 0, func(cfg *config.Config) {
+		cfg.Tenants[0].Harness = "codex"
+		cfg.Tenants[0].UserAgent = ""
+	})
+	raw := `{"model":"gpt-6.3-astra","store":true,"input":[` +
+		`{"type":"message","role":"developer","content":[{"type":"input_text","text":"rule"}]},` +
+		`{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}],` +
+		`"prompt_cache_key":"codex-session-1"}`
+	req, _ := http.NewRequest(http.MethodPost, rig.shield.URL+"/v1/responses", strings.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer shk_test")
+	req.Header.Set("User-Agent", "codex_exec/0.180.0")
+	req.Header.Set("Originator", "codex_exec")
+	resp, err := rig.shield.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	body := rig.lastBody.Load().(map[string]any)
+	if got, ok := body["store"].(bool); !ok || !got {
+		t.Fatalf("official Codex body was rewritten: store = %v", body["store"])
+	}
+	if _, exists := body["instructions"]; exists {
+		t.Fatal("official Codex developer message was moved out of input")
+	}
+	for _, h := range []string{"Session_id", "X-Client-Request-Id"} {
+		if got := upstreamHeaders.Get(h); got != "" {
+			t.Fatalf("synthetic header %s leaked upstream: %q", h, got)
+		}
+	}
+}
+
+// A client such as Codex CLI may be configured with the real provider key and
+// point at TurnShield. The shield must recognize that key directly and forward
+// the same credential upstream (no TurnShield bearer wrapper required).
+func TestAcceptsUpstreamKeyAsClientBearer(t *testing.T) {
+	var seenAuth string
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"r","output":[]}`))
+	}, 0, func(cfg *config.Config) {
+		cfg.Tenants[0].Keys = nil
+		cfg.Tenants[0].UpstreamKey = "sk-direct-provider-key"
+		cfg.Tenants[0].UpstreamKeys = []string{"sk-direct-provider-key"}
+	})
+	resp := rig.post(t, "/v1/responses", map[string]any{
+		"model": "m", "input": []any{map[string]any{"type": "message", "role": "user", "content": "hi"}},
+	}, "sk-direct-provider-key", false)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if seenAuth != "Bearer sk-direct-provider-key" {
+		t.Fatalf("upstream Authorization = %q", seenAuth)
+	}
+}
+
+// When an official Codex request omits prompt_cache_key, reuse its real
+// Session-Id value instead of generating a synthetic tsh_ key.
+func TestOfficialCodexCacheKeyMirrorsSessionId(t *testing.T) {
+	var seenCache string
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"r","output":[]}`))
+	}, 0, func(cfg *config.Config) {
+		cfg.Tenants[0].Harness = "codex"
+		cfg.Tenants[0].CacheKey = "derive"
+	})
+	req, _ := http.NewRequest(http.MethodPost, rig.shield.URL+"/v1/responses", strings.NewReader(
+		`{"model":"gpt-6.3-astra","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer shk_test")
+	req.Header.Set("User-Agent", "codex_exec/0.180.0")
+	req.Header.Set("Originator", "codex_exec")
+	req.Header.Set("Session-Id", "01a2ac86-7459-72c2-96f8-7d59d3f8ee66")
+	resp, err := rig.shield.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	body := rig.lastBody.Load().(map[string]any)
+	seenCache, _ = body["prompt_cache_key"].(string)
+	if seenCache != "01a2ac86-7459-72c2-96f8-7d59d3f8ee66" {
+		t.Fatalf("prompt_cache_key = %q, want Session-Id UUID", seenCache)
+	}
+}
+
+// With upstream_transport configured, Go still performs all request logic but
+// sends the final request to the local sidecar, which alone opens TLS upstream.
+func TestTransportSidecarReceivesFinalRequest(t *testing.T) {
+	var seenTarget, seenAuth string
+	var seenBody []byte
+	sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenTarget = r.Header.Get("X-TS-Upstream-URL")
+		seenAuth = r.Header.Get("Authorization")
+		seenBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"via-sidecar","output":[]}`))
+	}))
+	defer sidecar.Close()
+
+	rig := newRigWith(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("direct upstream must not be called when sidecar succeeds")
+	}, 0, func(cfg *config.Config) {
+		cfg.UpstreamTransport = sidecar.URL
+	})
+	resp := rig.post(t, "/v1/responses", map[string]any{
+		"model": "m", "input": []any{map[string]any{"type": "message", "role": "user", "content": "hi"}},
+	}, "shk_test", false)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if seenTarget != rig.upstream.URL+"/responses" {
+		t.Fatalf("sidecar target = %q, want %q", seenTarget, rig.upstream.URL+"/responses")
+	}
+	if seenAuth != "Bearer upstream-secret" {
+		t.Fatalf("sidecar Authorization = %q", seenAuth)
+	}
+	if !strings.Contains(string(seenBody), `"hi"`) {
+		t.Fatalf("sidecar body lost payload: %s", seenBody)
 	}
 }

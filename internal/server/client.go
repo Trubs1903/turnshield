@@ -16,7 +16,7 @@ var clientPatterns = []struct {
 	{"pi", regexp.MustCompile(`(?i)\bpi/([\w.\-]+)`)},
 	// pi also sends the bare product form "pi (linux; node/v26; x64)".
 	{"pi", regexp.MustCompile(`(?i)^pi \(`)},
-	{"codex", regexp.MustCompile(`(?i)\bcodex_cli_rs/([\w.\-]+)`)},
+	{"codex", regexp.MustCompile(`(?i)\bcodex[_-](?:cli_rs|exec|tui)/([\w.\-]+)`)},
 	{"opencode", regexp.MustCompile(`(?i)\bopencode/([\w.\-]+)`)},
 	{"crush", regexp.MustCompile(`(?i)\bCharm-Crush/([\w.\-]+)`)},
 	{"claude-code", regexp.MustCompile(`(?i)\b(claude-cli|claude-code)/([\w.\-]+)`)},

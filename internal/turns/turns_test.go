@@ -212,6 +212,23 @@ func TestNormalizeHoistsInstructions(t *testing.T) {
 	}
 }
 
+func TestNormalizePreservingPrefixesKeepsOfficialCodexShape(t *testing.T) {
+	body := decode(t, `{"store":false,"input":[
+		{"type":"message","role":"developer","content":[{"type":"input_text","text":"rule one"}]},
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}
+	]}`)
+	out, changed := NormalizePreservingPrefixes(body, Responses)
+	if changed {
+		t.Fatal("already stateless Codex body must not change")
+	}
+	if _, exists := out["instructions"]; exists {
+		t.Fatal("instructions must not be added")
+	}
+	if n := len(asSlice(out["input"])); n != 2 {
+		t.Fatalf("input length = %d, want 2", n)
+	}
+}
+
 func TestLimitError(t *testing.T) {
 	cases := []struct {
 		status int
@@ -341,5 +358,46 @@ func TestUserLimitError(t *testing.T) {
 				t.Fatalf("limit = %d, want %d", n, tc.wantN)
 			}
 		})
+	}
+}
+
+// Folded history must keep the official Codex CLI item schema: ordinary
+// message/role=user/input_text items with no gateway-specific markers.
+func TestFoldOutputUsesCodexCompatibleShape(t *testing.T) {
+	body := responsesBody(40, 2)
+	res, ok := Fold(body, Responses, 20, 4)
+	if !ok {
+		t.Fatal("expected a fold")
+	}
+	raw := flatten(res.Body["input"])
+	for _, banned := range []string{"[turn-shield]", "<<<turn", "[part "} {
+		if strings.Contains(raw, banned) {
+			t.Fatalf("fold left gateway marker %q in input", banned)
+		}
+	}
+	input := asSlice(res.Body["input"])
+	if len(input) == 0 {
+		t.Fatal("empty folded input")
+	}
+	// The folded transcript is the first non-prefix item and must be a normal
+	// Responses user message like the official client sends.
+	var folded map[string]any
+	for _, item := range input {
+		m := asMap(item)
+		if isPrefix(m) {
+			continue
+		}
+		folded = m
+		break
+	}
+	if folded == nil || str(folded, "type") != "message" || str(folded, "role") != "user" {
+		t.Fatalf("folded transcript item = %v, want message/user", folded)
+	}
+	parts := asSlice(folded["content"])
+	if len(parts) == 0 || str(asMap(parts[0]), "type") != "input_text" {
+		t.Fatalf("folded transcript content = %v, want input_text part", folded["content"])
+	}
+	if !strings.HasPrefix(str(asMap(parts[0]), "text"), transcriptPrefix) {
+		t.Fatalf("unexpected folded transcript preamble")
 	}
 }

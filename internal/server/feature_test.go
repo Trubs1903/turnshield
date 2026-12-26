@@ -539,3 +539,17 @@ func TestShieldHeadersModelIsSanitized(t *testing.T) {
 		t.Fatalf("model header too long: %d", len(got))
 	}
 }
+
+// No affinity must not rotate the pool: proactive key cycling is exactly what
+// the provider flags as multi-key rotation. The primary stays primary until it
+// actually fails or a conversation is pinned elsewhere.
+func TestKeyPoolDoesNotRotateWithoutAffinity(t *testing.T) {
+	pool := newKeyPool([]string{"k1", "k2"})
+	now := time.Now()
+	for i := 0; i < 4; i++ {
+		order := pool.orderFor("", now)
+		if len(order) != 2 || order[0] != "k1" {
+			t.Fatalf("call %d order = %v, want configured primary k1 first", i, order)
+		}
+	}
+}

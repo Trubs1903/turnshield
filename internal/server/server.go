@@ -268,6 +268,9 @@ func (s *Server) withRecovery(next http.Handler) http.Handler {
 			buf := make([]byte, 8)
 			if _, err := rand.Read(buf); err == nil {
 				r.Header.Set("X-Request-Id", hex.EncodeToString(buf))
+				// Mark the locally generated id so it is not forwarded upstream as
+				// an extra header the official client never sends.
+				r.Header.Set("X-TurnShield-Synthetic-Rid", "1")
 			}
 		}
 		w.Header().Set("X-Request-Id", r.Header.Get("X-Request-Id"))
@@ -396,6 +399,8 @@ var requestSkipHeaders = map[string]bool{
 	"proxy-authorization": true, "te": true, "trailer": true,
 	"transfer-encoding": true, "upgrade": true, "host": true,
 	"content-length": true, "authorization": true,
+	"x-turnshield-synthetic-rid": true,
+	"x-ts-upstream-url":          true,
 	// The Go transport negotiates compression itself so it can decode the
 	// reply; forwarding the client's value would hand us gzipped bytes to relay.
 	"accept-encoding": true,
@@ -406,8 +411,10 @@ var requestSkipHeaders = map[string]bool{
 // affinity and provider-side routing), originator and openai-beta: responses=
 // experimental, and the provider answers slower and caches worse without them.
 func forwardableHeaders(in, out http.Header) {
+	syntheticRID := in.Get("X-TurnShield-Synthetic-Rid") == "1"
 	for k, vs := range in {
-		if requestSkipHeaders[strings.ToLower(k)] {
+		lk := strings.ToLower(k)
+		if requestSkipHeaders[lk] || (syntheticRID && lk == "x-request-id") {
 			continue
 		}
 		for _, v := range vs {
@@ -422,39 +429,62 @@ func (s *Server) do(ctx context.Context, tenant *config.Tenant, key, method, pat
 	if tenant.Upstream != "" {
 		base = tenant.Upstream
 	}
-	target := base + strings.TrimPrefix(path, "/v1")
-	var body io.Reader
-	if len(payload) > 0 {
-		body = bytes.NewReader(payload)
+	upstreamURL := base + strings.TrimPrefix(path, "/v1")
+	transportBase := s.cfg().UpstreamTransport
+	build := func(target string, viaTransport bool) (*http.Request, error) {
+		var body io.Reader
+		if len(payload) > 0 {
+			body = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, target, body)
+		if err != nil {
+			return nil, err
+		}
+		forwardableHeaders(clientHeaders, req.Header)
+		if req.Header.Get("Content-Type") == "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		// Identity honesty: by default the client's own User-Agent is forwarded
+		// unchanged. TurnShield never impersonates another vendor's client.
+		agent := tenant.UserAgent
+		if agent == "" {
+			agent = clientHeaders.Get("User-Agent")
+		}
+		if agent == "" {
+			agent = "turnshield/" + Version
+		}
+		req.Header.Set("User-Agent", agent)
+		req.Header.Set("Accept", "application/json")
+		if stream {
+			req.Header.Set("Accept", "text/event-stream")
+		}
+		for k, v := range tenant.ExtraHeaders {
+			req.Header.Set(k, v)
+		}
+		if viaTransport {
+			req.Header.Set("X-TS-Upstream-URL", upstreamURL)
+		}
+		return req, nil
 	}
-	req, err := http.NewRequestWithContext(ctx, method, target, body)
+	target := upstreamURL
+	viaTransport := transportBase != ""
+	if viaTransport {
+		target = transportBase + path
+	}
+	req, err := build(target, viaTransport)
 	if err != nil {
 		return nil, err
 	}
-	forwardableHeaders(clientHeaders, req.Header)
-	if req.Header.Get("Content-Type") == "" {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	req.Header.Set("Authorization", "Bearer "+key)
-	// Identity honesty: by default the client's own User-Agent is forwarded
-	// unchanged. TurnShield never impersonates another vendor's client.
-	agent := tenant.UserAgent
-	if agent == "" {
-		agent = clientHeaders.Get("User-Agent")
-	}
-	if agent == "" {
-		agent = "turnshield/" + Version
-	}
-	req.Header.Set("User-Agent", agent)
-	req.Header.Set("Accept", "application/json")
-	if stream {
-		req.Header.Set("Accept", "text/event-stream")
-	}
-	for k, v := range tenant.ExtraHeaders {
-		req.Header.Set(k, v)
-	}
 	started := time.Now()
 	resp, err := s.client.Do(req)
+	// A dead sidecar must not take the guard down: fall back to the direct Go
+	// transport once. All turn/fold logic is unchanged either way.
+	if err != nil && viaTransport && ctx.Err() == nil {
+		if fallback, berr := build(upstreamURL, false); berr == nil {
+			resp, err = s.client.Do(fallback)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

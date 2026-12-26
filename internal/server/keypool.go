@@ -52,7 +52,6 @@ type keyPool struct {
 	mu     sync.Mutex
 	keys   []string
 	health *healthBook
-	cursor int
 	// affinity pins a conversation to the credential that last served it. A
 	// provider prompt cache lives per account/credential, so rotating keys inside
 	// one session splits the cache and lowers the hit rate that keeps the account
@@ -92,9 +91,9 @@ func fingerprint(key string) string {
 }
 
 // order returns the credentials to try, healthy ones first, parked ones last so
-// a request still has a chance when every key is cooling down. Rotation starts
-// at a moving cursor so healthy keys share the load instead of always using the
-// first one.
+// a request still has a chance when every key is cooling down. Configured order
+// is kept between requests: proactive multi-key rotation is what providers flag
+// as credential cycling, so the primary stays primary until it actually fails.
 func (p *keyPool) order(now time.Time) []string {
 	return p.orderFor("", now)
 }
@@ -102,19 +101,17 @@ func (p *keyPool) order(now time.Time) []string {
 // orderFor is order with session affinity: when affinity names a conversation
 // whose credential is still healthy, that credential goes first so the
 // provider-side prompt cache for the conversation keeps hitting. A parked or
-// missing credential falls back to normal rotation.
+// missing credential falls back to configured order, with parked keys last.
 func (p *keyPool) orderFor(affinity string, now time.Time) []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.keys) == 0 {
 		return nil
 	}
-	start := p.cursor % len(p.keys)
-	p.cursor++
 	healthy := make([]string, 0, len(p.keys))
 	parked := make([]string, 0, len(p.keys))
 	for i := 0; i < len(p.keys); i++ {
-		key := p.keys[(start+i)%len(p.keys)]
+		key := p.keys[i]
 		if p.health.parked(key, now) {
 			parked = append(parked, key)
 			continue

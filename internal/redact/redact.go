@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"sort"
 	"strings"
@@ -60,11 +61,105 @@ var secretPatterns = []secretPattern{
 
 // assignment matches KEY=value / "key": "value" for credential-like names and
 // captures the value in group 2.
-var assignment = regexp.MustCompile(`(?i)(["']?[A-Za-z0-9_.-]{0,64}(?:api[_-]?key|secret|token|passwd|password|private[_-]?key|authorization)[A-Za-z0-9_.-]{0,64}["']?\s*[:=]\s*)("(?:[^"\\]|\\.){4,}"|'(?:[^'\\]|\\.){4,}'|[^\s"']{8,})`)
+var assignment = regexp.MustCompile(`(?i)(["']?[A-Za-z0-9_.-]{0,64}(?:api[_-]?key|secret|token|passwd|password|passphrase|private[_-]?key|authorization|credentials?|creds)[A-Za-z0-9_.-]{0,64}["']?\s*[:=]\s*)("(?:[^"\\]|\\.){4,}"|'(?:[^'\\]|\\.){4,}'|[^\s"']{8,})`)
 
 // placeholderValue matches an existing placeholder so a second pass never
 // replaces it again.
 var placeholderValue = regexp.MustCompile(`^\[\[TS_SECRET_\d+\]\]$`)
+
+// randomToken matches long opaque tokens. looksRandomToken decides whether a
+// match is random enough to hide, which covers keys with any prefix while
+// leaving ordinary words and code identifiers alone.
+var randomToken = regexp.MustCompile(`[A-Za-z0-9_+-]{20,}`)
+
+func shannonEntropy(s string) float64 {
+	if s == "" {
+		return 0
+	}
+	var freq [256]int
+	for i := 0; i < len(s); i++ {
+		freq[s[i]]++
+	}
+	var h float64
+	n := float64(len(s))
+	for _, c := range freq {
+		if c > 0 {
+			p := float64(c) / n
+			h -= p * math.Log2(p)
+		}
+	}
+	return h
+}
+
+// looksRandomToken reports whether s looks like an opaque key rather than a
+// word or identifier. It requires length, character-class variety and entropy.
+func looksRandomToken(s string) bool {
+	core := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			core = append(core, c)
+		}
+	}
+	n := len(core)
+	if n < 20 {
+		return false
+	}
+	alnum := string(core)
+	lower, upper, digits, hex := 0, 0, 0, true
+	var freq [256]int
+	for i := 0; i < n; i++ {
+		c := alnum[i]
+		freq[c]++
+		switch {
+		case c >= 'a' && c <= 'z':
+			lower++
+		case c >= 'A' && c <= 'Z':
+			upper++
+		case c >= '0' && c <= '9':
+			digits++
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			hex = false
+		}
+	}
+	distinct := 0
+	for _, c := range freq {
+		if c > 0 {
+			distinct++
+		}
+	}
+	if distinct < 8 {
+		return false
+	}
+	h := shannonEntropy(alnum)
+	// Hex keys (common 32+ char secret form) have a small alphabet.
+	if hex && n >= 24 && distinct >= 10 && digits >= 2 && lower+upper >= 2 && h >= 3.2 {
+		return true
+	}
+	// Tokens mixing digits with letters from any prefix.
+	if digits >= 2 && lower+upper >= 8 && distinct >= 12 && h >= 4.0 {
+		return true
+	}
+	// Random keys made only of letters still show many case changes.
+	if digits == 0 && upper >= 3 && lower >= 3 && distinct >= 10 && h >= 4.0 {
+		transitions := 0
+		for i := 0; i+1 < n; i++ {
+			a, b := alnum[i], alnum[i+1]
+			if a >= 'A' && a <= 'Z' || a >= 'a' && a <= 'z' {
+				if b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' {
+					if (a >= 'A' && a <= 'Z') != (b >= 'A' && b <= 'Z') {
+						transitions++
+					}
+				}
+			}
+		}
+		if transitions >= 6 {
+			return true
+		}
+	}
+	return false
+}
 
 type span struct {
 	start int
@@ -78,11 +173,30 @@ type Redactor struct {
 	bySecret map[string]string
 	byToken  []struct{ token, secret string }
 	next     int
+	custom   []*regexp.Regexp
 }
 
 // New creates an empty redactor.
 func New() *Redactor {
 	return &Redactor{bySecret: map[string]string{}}
+}
+
+// NewWithPatterns creates a redactor that additionally hides every match of
+// the caller-supplied regular expressions. Config uses this to cover secret
+// formats that the built-in patterns do not recognize.
+func NewWithPatterns(patterns []string) (*Redactor, error) {
+	r := New()
+	for i, pattern := range patterns {
+		if strings.TrimSpace(pattern) == "" {
+			continue
+		}
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return nil, fmt.Errorf("redact pattern %d: %w", i+1, err)
+		}
+		r.custom = append(r.custom, re)
+	}
+	return r, nil
 }
 
 // Count reports how many distinct secrets were replaced.
@@ -118,11 +232,30 @@ func (r *Redactor) placeholder(secret string) string {
 	return token
 }
 
-func spansFor(text string) []span {
+func spansFor(text string, custom []*regexp.Regexp) []span {
 	var raw []span
 	for _, p := range secretPatterns {
 		for _, idx := range p.re.FindAllStringIndex(text, -1) {
 			raw = append(raw, span{start: idx[0], end: idx[1], typ: p.typ})
+		}
+	}
+	for _, re := range custom {
+		for _, idx := range re.FindAllStringIndex(text, -1) {
+			if idx[0] < idx[1] {
+				raw = append(raw, span{start: idx[0], end: idx[1], typ: "custom"})
+			}
+		}
+	}
+	for _, idx := range randomToken.FindAllStringIndex(text, -1) {
+		start, end := idx[0], idx[1]
+		for start < end && strings.ContainsRune("_-+", rune(text[start])) {
+			start++
+		}
+		for end > start && strings.ContainsRune("_-+", rune(text[end-1])) {
+			end--
+		}
+		if end-start >= 20 && looksRandomToken(text[start:end]) {
+			raw = append(raw, span{start: start, end: end, typ: "random_token"})
 		}
 	}
 	for _, m := range assignment.FindAllStringSubmatchIndex(text, -1) {
@@ -153,7 +286,7 @@ func (r *Redactor) RedactText(text string) string {
 	if r == nil || text == "" {
 		return text
 	}
-	spans := spansFor(text)
+	spans := spansFor(text, r.custom)
 	if len(spans) == 0 {
 		return text
 	}
@@ -200,11 +333,20 @@ func (r *Redactor) RestoreText(text string) string {
 	return text
 }
 
-// skipKeys are structural payload fields whose values are identifiers, not
-// prompt content, and must stay byte-stable.
+// skipKeys are structural payload fields whose values are identifiers or
+// binary payloads, not prompt content, and must stay byte-stable. Rewriting
+// image_url breaks the base64 data URL that upstream image inputs require.
 var skipKeys = map[string]bool{
 	"model":            true,
 	"prompt_cache_key": true,
+	"image_url":        true,
+	"file_data":        true,
+}
+
+// isDataURL reports whether s is an inline base64 data URL. Such payloads must
+// pass through unchanged or the upstream rejects them as invalid base64.
+func isDataURL(s string) bool {
+	return strings.HasPrefix(s, "data:") && strings.Contains(s, ";base64,")
 }
 
 // RedactValue walks a decoded JSON value and rewrites every string. Maps are
@@ -215,6 +357,9 @@ func (r *Redactor) RedactValue(v any) any {
 	}
 	switch t := v.(type) {
 	case string:
+		if isDataURL(t) {
+			return t
+		}
 		return r.RedactText(t)
 	case map[string]any:
 		for k, val := range t {

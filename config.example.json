@@ -25,5 +25,6 @@
         "${XINGCHI_API_KEY}"
       ]
     }
-  ]
+  ],
+  "upstream_transport": ""
 }

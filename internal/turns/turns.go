@@ -305,7 +305,7 @@ func renderItem(m map[string]any, proto Protocol) (string, []any) {
 	case role == "user":
 		// A previous transcript is re-used verbatim instead of being nested, so
 		// repeated folds keep the bytes (and the prompt cache prefix) intact.
-		if strings.HasPrefix(body, "[turn-shield]") {
+		if strings.HasPrefix(body, transcriptPrefix) {
 			return body + "\n", images
 		}
 		return fmt.Sprintf("user: %s\n", body), images
@@ -325,74 +325,44 @@ func stringOr(m map[string]any, key, fallback string) string {
 	return fallback
 }
 
-// chunkChars bounds one transcript message. Segments are only split between
-// items, never inside one.
-const chunkChars = 60_000
+const transcriptPrefix = "Earlier conversation:"
 
-// transcript renders a range of turns verbatim and splits only *between* items,
-// so no message, call or tool result is ever cut in half.
+// transcript renders folded turns verbatim into one ordinary user message.
+// It uses the same item shape as an official Codex CLI message (message/role
+// user/input_text) without proxy-specific markers, so the folded history does
+// not look like a gateway annotation.
 func transcript(folded [][]any, proto Protocol) ([]string, []any) {
-	header := "[turn-shield] Verbatim transcript of earlier turns. Nothing was summarised or truncated:\n" +
-		"every assistant message, tool call and tool result below is the original content.\n\n"
-
-	segments := []string{}
 	var current strings.Builder
-	current.WriteString(header)
+	current.WriteString(transcriptPrefix + "\n\n")
 	var images []any
-
-	flush := func() {
-		if current.Len() > 0 {
-			segments = append(segments, current.String())
-			current.Reset()
-		}
-	}
-
-	for index, turn := range folded {
-		block := strings.Builder{}
-		fmt.Fprintf(&block, "<<<turn %d>>>\n", index+1)
+	for _, turn := range folded {
 		for _, raw := range turn {
 			line, imgs := renderItem(asMap(raw), proto)
-			block.WriteString(line)
+			current.WriteString(line)
 			images = append(images, imgs...)
 		}
-		block.WriteString("\n")
-
-		if current.Len()+block.Len() > chunkChars && current.Len() > len(header) {
-			flush()
-		}
-		current.WriteString(block.String())
+		current.WriteString("\n")
 	}
-	flush()
-	if len(segments) == 0 {
-		segments = []string{header}
-	}
-	return segments, images
+	return []string{current.String()}, images
 }
 
-// transcriptMessages wraps the verbatim segments into user messages. Consecutive
-// user messages are accepted by both OpenAI wire formats, and images are carried
-// along as ordinary content parts so no attachment is lost either.
+// transcriptMessages wraps the verbatim segment into a normal user message.
+// Images ride along as ordinary content parts so no attachment is lost.
 func transcriptMessages(segments []string, images []any, proto Protocol) []any {
 	out := make([]any, 0, len(segments))
-	for i, segment := range segments {
-		body := segment
-		if len(segments) > 1 {
-			body = fmt.Sprintf("[part %d/%d]\n%s", i+1, len(segments), segment)
-		}
+	for _, segment := range segments {
 		if proto == Chat {
-			if i == 0 && len(images) > 0 {
-				parts := []any{map[string]any{"type": "text", "text": body}}
+			if len(images) > 0 {
+				parts := []any{map[string]any{"type": "text", "text": segment}}
 				parts = append(parts, images...)
 				out = append(out, map[string]any{"role": "user", "content": parts})
 				continue
 			}
-			out = append(out, map[string]any{"role": "user", "content": body})
+			out = append(out, map[string]any{"role": "user", "content": segment})
 			continue
 		}
-		parts := []any{map[string]any{"type": "input_text", "text": body}}
-		if i == 0 {
-			parts = append(parts, images...)
-		}
+		parts := []any{map[string]any{"type": "input_text", "text": segment}}
+		parts = append(parts, images...)
 		out = append(out, map[string]any{"type": "message", "role": "user", "content": parts})
 	}
 	return out
@@ -494,6 +464,17 @@ func Fold(body map[string]any, proto Protocol, limit, keepTurns int) (Result, bo
 // responses, no previous_response_id chaining, and standing instructions hoisted
 // into `instructions` (some gateways drop system/developer items from `input`).
 func Normalize(body map[string]any, proto Protocol) (map[string]any, bool) {
+	return normalize(body, proto, true)
+}
+
+// NormalizePreservingPrefixes applies the same stateless rewrites but keeps
+// system/developer items inside `input`, matching the wire shape of the official
+// Codex CLI, which sends developer messages there instead of in `instructions`.
+func NormalizePreservingPrefixes(body map[string]any, proto Protocol) (map[string]any, bool) {
+	return normalize(body, proto, false)
+}
+
+func normalize(body map[string]any, proto Protocol, hoistPrefixes bool) (map[string]any, bool) {
 	changed := false
 	// Only touch OpenAI Responses payloads. A foreign protocol (Anthropic
 	// /v1/messages, embeddings, vendor extensions) must be proxied untouched:
@@ -517,6 +498,9 @@ func Normalize(body map[string]any, proto Protocol) (map[string]any, bool) {
 		changed = true
 	}
 
+	if !hoistPrefixes {
+		return out, changed
+	}
 	items := asSlice(out["input"])
 	var hoisted []string
 	rest := make([]any, 0, len(items))

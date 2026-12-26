@@ -196,6 +196,9 @@ func TestAnthropicMessagesAreTranslated(t *testing.T) {
 	if upstream["instructions"] != "be brief" {
 		t.Fatalf("system prompt lost: %v", upstream["instructions"])
 	}
+	if got, _ := rig.lastPath.Load().(string); got != "/responses" {
+		t.Fatalf("upstream path = %q, want /responses", got)
+	}
 }
 
 // count_tokens must be answered locally: a probe that reaches the relay counts

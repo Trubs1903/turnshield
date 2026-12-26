@@ -23,6 +23,31 @@ const Version = "1.0.0"
 
 // handleProxy is the core path: authenticate, keep the request under the turn
 // cap, forward it, and recover once if the provider still refuses.
+// officialCodexRequest reports whether the request comes from an official Codex
+// client (CLI/TUI/exec). Such requests already carry the exact headers and body
+// shape the relay expects, so the proxy must not rewrite that shape.
+func officialCodexRequest(h http.Header, body map[string]any) bool {
+	ua := strings.ToLower(strings.TrimSpace(h.Get("User-Agent")))
+	if strings.HasPrefix(ua, "codex_cli_rs/") || strings.HasPrefix(ua, "codex_exec/") || strings.HasPrefix(ua, "codex-tui/") {
+		return true
+	}
+	orig := strings.ToLower(strings.TrimSpace(h.Get("Originator")))
+	if strings.HasPrefix(orig, "codex_cli_rs") || strings.HasPrefix(orig, "codex_exec") || strings.HasPrefix(orig, "codex-tui") {
+		return true
+	}
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(k), "x-codex-") {
+			return true
+		}
+	}
+	if meta, ok := body["client_metadata"].(map[string]any); ok {
+		if o, _ := meta["originator"].(string); strings.HasPrefix(strings.ToLower(o), "codex") {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	var prepMs, upstreamMs, ttfbMs int64
@@ -40,12 +65,13 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	keptTurns := 0
 	modelUsed := ""
 	secretsRedacted := 0
+	streamFailureInfo := ""
 
 	defer func() {
 		// "errors" means real failures, not probe noise: upstream 404s come from
 		// endpoints a client guesses (/v1/props, /v1/models/<unknown>) and are
 		// normal traffic. Count only faults the operator can act on.
-		if tenant != nil && countsAsError(status) {
+		if tenant != nil && (streamFailureInfo != "" || countsAsError(status)) {
 			s.tenantStatsFor(tenant.Name).Errors.Add(1)
 		}
 		// Latency samples are taken here, after the stream finished: recording them
@@ -63,7 +89,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		}).Add(1)
 		s.log.Info("request",
 			"rid", r.Header.Get("X-Request-Id"),
-			"user_agent", r.Header.Get("User-Agent"),
+			"user_agent", effectiveUserAgent(tenant, r.Header.Get("User-Agent")),
 			"tenant", tenantName(tenant), "path", r.URL.Path, "protocol", proto.String(),
 			"client", clientFamily, "client_version", clientVersion, "key", keyUsed,
 			"model", modelUsed,
@@ -71,19 +97,21 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			"status", status, "turns_before", before, "turns_after", after,
 			"folded_turns", folded, "retried", retried,
 			"transcript_chars", transcriptChars, "lossless", lossless, "cache_key_set", cacheKeySet,
-			"secrets_redacted", secretsRedacted,
+			"secrets_redacted", secretsRedacted, "stream_failure", streamFailureInfo,
 			"duration_ms", time.Since(started).Milliseconds(),
 			"prep_ms", prepMs, "upstream_ms", upstreamMs, "ttfb_ms", ttfbMs,
 		)
 	}()
 
+	guessedFamily, guessedVersion := detectClient(r.Header.Get("User-Agent"),
+		r.Header.Get("Originator"), r.URL.Path, false)
 	token := bearer(r)
 	if token == "" {
 		status = http.StatusUnauthorized
 		writeError(w, status, "missing_key", "provide a TurnShield key as a bearer token")
 		return
 	}
-	tenant, ok := s.cfg().Lookup(token)
+	tenant, ok := s.cfg().LookupFor(token, guessedFamily)
 	if !ok {
 		status = http.StatusUnauthorized
 		writeError(w, status, "invalid_key", "unknown TurnShield key")
@@ -91,11 +119,16 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.trackTenant(reqID, tenant.Name)
-	clientFamily, clientVersion = detectClient(r.Header.Get("User-Agent"),
-		r.Header.Get("Originator"), r.URL.Path, false)
+	clientFamily, clientVersion = guessedFamily, guessedVersion
 	// A configured harness wins over guessing: this tenant presents itself upstream
 	// as codex (or whichever harness), so that is what it must be counted as.
 	if tenant.Harness != "" {
+		// The configured harness is the identity presented upstream, so do not
+		// keep a version string detected from a different client (Crush sends a
+		// version that would otherwise be logged as codex's own version).
+		if clientFamily != tenant.Harness {
+			clientVersion = ""
+		}
 		clientFamily = tenant.Harness
 	}
 	if clientFamily != "" {
@@ -171,15 +204,43 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A translated Anthropic request now has a Responses body, so it must go
+	// to the relay's Responses endpoint, not to the original /v1/messages path.
+	upstreamPath := r.URL.RequestURI()
+	if anthropicIn {
+		upstreamPath = "/v1/responses"
+	}
+
 	policy := tenant.Policy
-	body, _ = turns.Normalize(body, proto)
+	officialCodex := officialCodexRequest(r.Header, body)
+	if !officialCodex {
+		// Leave official Codex requests byte-shape compatible: do not rewrite
+		// fields such as store/previous_response_id or hoist developer messages.
+		body, _ = turns.Normalize(body, proto)
+	}
+	// Codex uses the same UUID for Session-Id and prompt_cache_key. If a
+	// client omitted the body field, reuse its real session header instead of
+	// inventing a synthetic tsh_ key: this keeps the provider cache namespace
+	// stable and matches the official client's wire convention.
+	if officialCodex {
+		if key, _ := body["prompt_cache_key"].(string); strings.TrimSpace(key) == "" {
+			for _, h := range []string{"Session-Id", "session_id", "x-client-request-id"} {
+				if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
+					body["prompt_cache_key"] = v
+					break
+				}
+			}
+		}
+	}
 	body, cacheKeySet = turns.ApplyCacheKey(body, proto, tenant.Name, policy.CacheKey)
 	// A harness identity that upstream recognises comes with a session id. Relay
 	// prompt caches are keyed by it, so when the client sends none the shield reuses
 	// the prompt cache key it just derived: one conversation, one session.
-	if tenant.Harness != "" {
+	// Codex CLI uses the hyphenated `session-id` header, so check both spellings
+	// and do not add a synthetic header to a request that already carries one.
+	if tenant.Harness != "" && !officialCodex {
 		if key, ok := body["prompt_cache_key"].(string); ok && key != "" {
-			if r.Header.Get("session_id") == "" {
+			if r.Header.Get("session_id") == "" && r.Header.Get("session-id") == "" {
 				r.Header.Set("session_id", key)
 			}
 			if r.Header.Get("x-client-request-id") == "" {
@@ -263,7 +324,13 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// request goes straight to the fallback instead of paying the 404 again.
 	var redactor *redact.Redactor
 	if tenant.RedactSecrets {
-		redactor = redact.New()
+		var redactErr error
+		redactor, redactErr = redact.NewWithPatterns(tenant.RedactPatterns)
+		if redactErr != nil {
+			status = http.StatusInternalServerError
+			writeError(w, status, "redact_config_failed", redactErr.Error())
+			return
+		}
 		body = redactor.RedactValue(body).(map[string]any)
 		secretsRedacted = redactor.Count()
 		if secretsRedacted > 0 {
@@ -303,7 +370,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			writeError(w, status, "local_loop_guard", "the same request was sent too many times in a short window; the relay treats that as a loop")
 			return
 		}
-		resp, servedBy, err = s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), payload, clientStream || aggregate, r.Header, affinity)
+		resp, servedBy, err = s.withTransientRetry(r.Context(), tenant, r.Method, upstreamPath, payload, clientStream || aggregate, r.Header, affinity)
 		if err != nil {
 			break
 		}
@@ -390,7 +457,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 					s.metrics.Counter("turnshield_retries_total", map[string]string{"tenant": tenant.Name}).Add(1)
 					tstats.Retries.Add(1)
 					retried = true
-					if retryResp, retryKey, retryErr := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), retryPayload, clientStream || aggregate, r.Header, affinity); retryErr == nil && retryResp != nil {
+					if retryResp, retryKey, retryErr := s.withTransientRetry(r.Context(), tenant, r.Method, upstreamPath, retryPayload, clientStream || aggregate, r.Header, affinity); retryErr == nil && retryResp != nil {
 						resp = retryResp
 						keyUsed = retryKey
 					} else {
@@ -410,6 +477,30 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			resp.Body = multiReadCloser{Reader: io.MultiReader(bytes.NewReader(errPrefix), origBody), Closer: origBody}
 		}
 	}
+	// Observe terminal failure events inside an HTTP 200 SSE stream. The relay
+	// reports provider faults as response.failed (or error) after the stream has
+	// opened; without this the request looked like a 200 success in logs and
+	// metrics while the client only saw an opaque upstream_error.
+	observeStreamFailure := func(resp *http.Response) {
+		if resp == nil || resp.Body == nil || !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+			return
+		}
+		watcher := newSSEFailureWatcher(func(f streamFailure) {
+			streamFailureInfo = f.summary()
+			class := f.Class
+			if class == "" {
+				class = "other"
+			}
+			s.metrics.Counter("turnshield_upstream_errors_total", map[string]string{"tenant": tenant.Name, "class": class}).Add(1)
+			s.log.Warn("upstream stream reported a failure",
+				"rid", reqID, "tenant", tenant.Name,
+				"event", f.Event, "class", class, "code", f.Code,
+				"error_type", f.ErrorType, "message", f.Message)
+		})
+		orig := resp.Body
+		resp.Body = &streamFailureReadCloser{r: orig, c: orig, w: watcher}
+	}
+	observeStreamFailure(resp)
 	if redactor != nil && redactor.Count() > 0 && resp.StatusCode < 400 {
 		// Put the real secrets back before the client sees the reply. Error
 		// bodies stay scrubbed so a secret echoed by the relay never lands in
@@ -477,7 +568,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			retried = true
 			tstats.Retries.Add(1)
 			s.metrics.Counter("turnshield_retries_total", map[string]string{"tenant": tenant.Name}).Add(1)
-			nextResp, nextKey, retryErr := s.withTransientRetry(r.Context(), tenant, r.Method, r.URL.RequestURI(), withRetryMarker(payload, attempt+2), true, r.Header, affinity)
+			nextResp, nextKey, retryErr := s.withTransientRetry(r.Context(), tenant, r.Method, upstreamPath, withRetryMarker(payload, attempt+2), true, r.Header, affinity)
 			if retryErr != nil {
 				lastErr = retryErr
 				break
@@ -486,6 +577,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			resp = nextResp
+			observeStreamFailure(resp)
 			keyUsed = nextKey
 			status = resp.StatusCode
 			if status >= 400 {
@@ -595,11 +687,10 @@ func affinityID(r *http.Request, body map[string]any) string {
 			return truncateAffinity(key)
 		}
 	}
-	if v := strings.TrimSpace(r.Header.Get("session_id")); v != "" {
-		return truncateAffinity(v)
-	}
-	if v := strings.TrimSpace(r.Header.Get("x-client-request-id")); v != "" {
-		return truncateAffinity(v)
+	for _, name := range []string{"session_id", "session-id", "x-client-request-id", "x-codex-window-id"} {
+		if v := strings.TrimSpace(r.Header.Get(name)); v != "" {
+			return truncateAffinity(v)
+		}
 	}
 	return ""
 }

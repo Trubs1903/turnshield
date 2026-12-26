@@ -2,7 +2,7 @@
 
 ## Perintah dan prasyarat
 
-Jalankan dari direktori `turnshield/`, bukan `/home/trubs`. Modul membutuhkan Go 1.23 atau lebih baru dan hanya memakai pustaka standar, tanpa dependensi modul pihak ketiga.
+Jalankan dari direktori `turnshield/`, bukan `/home/trubs`. Modul Go membutuhkan Go 1.23 atau lebih baru dan hanya memakai pustaka standar, tanpa dependensi modul pihak ketiga. Sidecar transport Rust opsional berada di `cmd/ts-transport/` (`make transport`), bukan bagian logika turn/fold.
 
 | Kebutuhan | Perintah | Catatan |
 | --- | --- | --- |
@@ -42,9 +42,9 @@ Router meneruskan seluruh `/v1/*`, bukan hanya endpoint percakapan. Permintaan t
 
 - Satu model turn adalah satu blok assistant **ditambah setiap function/tool call**. Hasil tool tidak ikut dihitung. Jumlah user message adalah batas independen, bukan sinonim model turn.
 - Responses memakai `input`; Chat Completions memakai `messages`. Normalisasi Responses hanya berlaku jika `input` berupa array: `store:false`, hapus `previous_response_id`, pindahkan system/developer ke `instructions`. Jangan menambahkan field Responses ke payload protokol lain.
-- Fold mempertahankan standing instructions, isi historis dalam transcript, gambar sebagai content parts nyata, serta jendela terbaru dalam bentuk terstruktur. Pertahankan tes marker, output tool 100 KB, gambar, dan repeated folds saat mengubah renderer.
+- Fold mempertahankan standing instructions, isi historis dalam transcript, gambar sebagai content parts nyata, serta jendela terbaru dalam bentuk terstruktur. Item transcript memakai bentuk pesan resmi Codex CLI tanpa penanda gateway. Pertahankan tes marker, output tool 100 KB, gambar, dan repeated folds saat mengubah renderer.
 - Pemisahan riwayat mengikuti batas user turn, bukan sembarang indeks atau hasil tool. Jangan memisahkan pasangan call/result atau menghapus seluruh current turn. Satu current turn raksasa dapat tetap melebihi batas; server mencatat oversize, bukan membuang isinya.
-- `chunkChars = 60_000` adalah ambang pengelompokan transcript, bukan izin memotong satu hasil tool. Blok besar tetap utuh dan dapat melebihi ambang itu.
+- Transcript folded dikirim sebagai satu pesan `message`/`input_text` biasa; blok besar tetap utuh.
 - Folding mengubah struktur, bukan membuat ringkasan token. Jangan menganggap `max_input_tokens` menjamin permintaan akan muat dalam context window: estimasinya kasar dan isi lama tetap dibawa.
 - Mode cache key `preserve` mempertahankan key klien; `derive` mengisi yang kosong berdasarkan tenant, model, dan user pertama. Header afinitas klien seperti `session_id`, `originator`, dan `openai-beta` perlu tetap diteruskan. Token/cache metrics harus berasal dari jawaban provider, bukan estimasi.
 
